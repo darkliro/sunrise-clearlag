@@ -27,6 +27,32 @@ fn setup() -> SdkResult<(LiveServerHost, PluginManager, WorldId)> {
     Ok((host, manager, world_id))
 }
 
+fn parse_kind(kind: &str) -> SdkResult<NamespacedKey> {
+    if kind.contains(':') {
+        NamespacedKey::parse(kind)
+    } else {
+        NamespacedKey::minecraft(kind)
+    }
+}
+
+fn announce_spawn(
+    host: &mut LiveServerHost,
+    world_id: &WorldId,
+    entity_id: EntityId,
+    kind: &str,
+    x: f64,
+    z: f64,
+) -> SdkResult<()> {
+    let mut event = EntitySpawnEvent {
+        entity_id,
+        entity_type: parse_kind(kind)?,
+        location: Location::at(world_id.clone(), x, 64.0, z),
+        cancelled: false,
+    };
+    sunrise_plugin_sdk::event::dispatch_event_observe(host, &mut event)?;
+    Ok(())
+}
+
 fn spawn(
     host: &mut LiveServerHost,
     world_id: &WorldId,
@@ -34,7 +60,7 @@ fn spawn(
     x: f64,
     z: f64,
 ) -> SdkResult<EntityId> {
-    let key = NamespacedKey::minecraft(kind)?;
+    let key = parse_kind(kind)?;
     let location = Location::at(world_id.clone(), x, 64.0, z);
     let mut spawned: Option<EntityId> = None;
     let mut error: Option<SdkError> = None;
@@ -54,7 +80,10 @@ fn spawn(
     if let Some(err) = error {
         return Err(err);
     }
-    spawned.ok_or_else(|| SdkError::PluginError("entity was not spawned".to_owned()))
+    let spawned =
+        spawned.ok_or_else(|| SdkError::PluginError("entity was not spawned".to_owned()))?;
+    announce_spawn(host, world_id, spawned, kind, x, z)?;
+    Ok(spawned)
 }
 
 fn drop_stack(
@@ -82,7 +111,10 @@ fn drop_stack(
     if let Some(err) = error {
         return Err(err);
     }
-    dropped.ok_or_else(|| SdkError::PluginError("item was not dropped".to_owned()))
+    let dropped =
+        dropped.ok_or_else(|| SdkError::PluginError("item was not dropped".to_owned()))?;
+    announce_spawn(host, world_id, dropped, "item", x, z)?;
+    Ok(dropped)
 }
 
 fn entity_ids(host: &LiveServerHost, world_id: &WorldId, kind_suffix: &str) -> Vec<EntityId> {
@@ -172,6 +204,8 @@ fn exported_service_checks_hotspots_and_clears_with_whitelist() -> SdkResult<()>
             );
         });
     });
+    announce_spawn(&mut host, &world_id, wolf, "wolf", 2.5, 0.5)?;
+    announce_spawn(&mut host, &world_id, star, "item", 8.0, 0.0)?;
 
     let snapshot = service.check(&mut host);
     assert_eq!(snapshot.total_items, 4);
@@ -196,7 +230,7 @@ fn exported_service_checks_hotspots_and_clears_with_whitelist() -> SdkResult<()>
     let report = service.clear_smart(&mut host, SweepTarget::All);
     assert_eq!(report.removed_mobs, 1);
     assert_eq!(report.removed_items, 0);
-    assert_eq!(report.protected_skipped, 3);
+    assert_eq!(report.protected_skipped, 2);
     assert_eq!(entity_ids(&host, &world_id, "zombie").len(), 0);
     assert_eq!(entity_ids(&host, &world_id, "villager").len(), 1);
     assert_eq!(entity_ids(&host, &world_id, "wolf").len(), 1);
@@ -414,6 +448,148 @@ fn reload_and_persist_use_scoped_config_store() -> SdkResult<()> {
         messages.iter().any(|line| line.contains("enabled=false")),
         "{messages:?}"
     );
+    manager_disable(host, manager)?;
+    Ok(())
+}
+
+#[test]
+fn smart_sweep_budget_is_enforced_across_calls() -> SdkResult<()> {
+    let (mut host, manager, world_id) = setup()?;
+    let service = host.services().require::<ClearLagService>()?;
+    service.replace_config(ClearLagConfig {
+        max_removals_per_tick: 2,
+        broadcast_events: false,
+        ..ClearLagConfig::default()
+    });
+    for index in 0..5 {
+        drop_stack(&mut host, &world_id, "dirt", f64::from(index), 0.0)?;
+    }
+    assert_eq!(entity_ids(&host, &world_id, "item").len(), 5);
+
+    let first = service.clear(&mut host, SweepTarget::Items);
+    assert_eq!(first.removed_items, 2);
+    assert_eq!(first.deferred, 3);
+    assert_eq!(entity_ids(&host, &world_id, "item").len(), 3);
+
+    let second = service.clear(&mut host, SweepTarget::Items);
+    assert_eq!(second.removed_items, 2);
+    assert_eq!(second.deferred, 1);
+    assert_eq!(entity_ids(&host, &world_id, "item").len(), 1);
+
+    let third = service.clear(&mut host, SweepTarget::Items);
+    assert_eq!(third.removed_items, 1);
+    assert_eq!(third.deferred, 0);
+    assert_eq!(entity_ids(&host, &world_id, "item").len(), 0);
+
+    manager_disable(host, manager)?;
+    Ok(())
+}
+
+#[test]
+fn smart_sweep_decouples_item_and_mob_hotspots() -> SdkResult<()> {
+    let (mut host, manager, world_id) = setup()?;
+    let service = host.services().require::<ClearLagService>()?;
+    service.replace_config(ClearLagConfig {
+        chunk_item_threshold: 2,
+        chunk_entity_threshold: 2,
+        broadcast_events: false,
+        ..ClearLagConfig::default()
+    });
+
+    drop_stack(&mut host, &world_id, "dirt", 0.0, 0.0)?;
+    drop_stack(&mut host, &world_id, "dirt", 2.0, 0.0)?;
+    spawn(&mut host, &world_id, "zombie", 0.5, 0.5)?;
+
+    drop_stack(&mut host, &world_id, "dirt", 40.0, 40.0)?;
+    spawn(&mut host, &world_id, "cow", 40.5, 40.5)?;
+    spawn(&mut host, &world_id, "cow", 41.5, 40.5)?;
+
+    let report = service.clear_smart(&mut host, SweepTarget::All);
+    assert_eq!(report.removed_items, 2);
+    assert_eq!(report.removed_mobs, 2);
+    assert_eq!(entity_ids(&host, &world_id, "item").len(), 1);
+    assert_eq!(entity_ids(&host, &world_id, "zombie").len(), 1);
+    assert_eq!(entity_ids(&host, &world_id, "cow").len(), 0);
+
+    manager_disable(host, manager)?;
+    Ok(())
+}
+
+#[test]
+fn modded_contraptions_are_protected_and_gregtech_wildcard_whitelists() -> SdkResult<()> {
+    let (mut host, manager, world_id) = setup()?;
+    let service = host.services().require::<ClearLagService>()?;
+    spawn(&mut host, &world_id, "create:contraption", 0.5, 0.5)?;
+    spawn(&mut host, &world_id, "create:seat", 1.5, 0.5)?;
+    spawn(&mut host, &world_id, "create:train", 2.5, 0.5)?;
+    spawn(&mut host, &world_id, "gregtech:monster", 3.5, 0.5)?;
+
+    let report = service.clear(&mut host, SweepTarget::All);
+    assert_eq!(report.removed_total(), 0);
+    assert_eq!(
+        host.server()
+            .mock_world(&world_id)
+            .map(|w| w.entities().len()),
+        Some(4)
+    );
+
+    let messages = console_cmd(&mut host, "/clearlag whitelist add gregtech:*")?;
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("Added gregtech:*")),
+        "{messages:?}"
+    );
+    service.replace_config(ClearLagConfig {
+        clearable_modded_mobs: vec!["gregtech:*".to_owned()],
+        whitelist: service.whitelist_list(),
+        ..ClearLagConfig::default()
+    });
+    let report = service.clear(&mut host, SweepTarget::Mobs);
+    assert_eq!(report.removed_total(), 0);
+    assert_eq!(report.protected_skipped, 1);
+
+    let messages = console_cmd(&mut host, "/clearlag whitelist remove gregtech:*")?;
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("Removed gregtech:*")),
+        "{messages:?}"
+    );
+    assert!(!service.config().whitelist_contains("gregtech:monster"));
+    assert!(
+        service
+            .config()
+            .clearable_modded_contains("gregtech:monster")
+    );
+    let report = service.clear(&mut host, SweepTarget::Mobs);
+    assert_eq!(report.removed_mobs, 1);
+    let remaining = host
+        .server()
+        .mock_world(&world_id)
+        .map(|world| world.entities().len())
+        .unwrap_or_default();
+    assert_eq!(remaining, 3);
+
+    manager_disable(host, manager)?;
+    Ok(())
+}
+
+#[test]
+fn pickup_event_forgets_item_entity() -> SdkResult<()> {
+    let (mut host, manager, world_id) = setup()?;
+    let service = host.services().require::<ClearLagService>()?;
+    let item = drop_stack(&mut host, &world_id, "dirt", 0.0, 0.0)?;
+    assert_eq!(service.status().tracked_entities, 1);
+    let mut pickup = sunrise_plugin_sdk::events::entity::EntityPickupItemEvent {
+        entity_id: EntityId::new(999),
+        item_entity_id: item,
+        item: ItemStack::new(MaterialId::minecraft("dirt")?, 1)?,
+        remaining: 0,
+        cancelled: false,
+    };
+    sunrise_plugin_sdk::event::dispatch_event_observe(&mut host, &mut pickup)?;
+    assert_eq!(service.status().tracked_entities, 0);
     manager_disable(host, manager)?;
     Ok(())
 }

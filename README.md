@@ -12,17 +12,35 @@ the Sunrise SDK and the documented behaviour of ClearLag-style cleanup tools.
 ## What it does
 
 - Periodic smart sweeps driven by Folia `GlobalRegionScheduler::run_at_fixed_rate`.
+- Zero full-world scans on tick: an incremental event-driven tracker consumes
+  `EntitySpawnEvent`, `EntityDeathEvent`, `EntityPickupItemEvent` and `ChunkUnloadEvent`
+  events and maintains per-chunk item/mob/protection indices in memory.
+- Every sweep (automatic or manual) is bounded by `max_removals_per_tick` (default 128); any
+  eligible leftovers are reported as `deferred` instead of stalling the server tick.
 - Configurable warning countdowns (default 60 s and 10 s before a sweep).
-- Per-chunk item and mob cluster thresholds so only overflow "hotspot" chunks are touched by
-  automatic sweeps, while manual `/clearlag clear` sweeps every loaded chunk.
-- Protected whitelist: entity and item identifiers (`minecraft:nether_star`,
-  `minecraft:shulker_box`, `minecraft:villager`, `minecraft:armor_stand`, etc.), named
-  entities, tamed pets (`sunrise:tamed` / owner-style PDC markers) and players.
-- Dropped-item material metadata is read from entity PDC keys `item`, `item_type` or `item_id`
-  when the host exposes it; otherwise the entity kind `minecraft:item` is matched.
+- Decoupled per-chunk item and mob cluster thresholds: a chunk over only the item threshold
+  sweeps items only, and a chunk over only the mob threshold sweeps mobs only. Manual
+  `/clearlag clear` sweeps every tracked chunk.
+- Explicit mob classification: only known vanilla `minecraft:` mobs are mobs by default.
+  Modded technical/contraption entities (Create contraptions, seats, trains, etc.) are never
+  treated as mobs. A modded mob namespace or id must be opted in through
+  `clearable_modded_mobs` (namespace wildcards such as `gregtech:*` are supported).
+- Protected whitelist supporting entity/item identifiers and namespace wildcards
+  (`gregtech:*`, `create:*`), plus named entities, tamed pets and players.
 - Configuration lives in the plugin-scoped `clearlag.toml` through `ConfigStore`, loaded on
   enable/reload and saved atomically on whitelist changes and disable.
 - `#![forbid(unsafe_code)]`; no filesystem calls, locks or blocking work in lifecycle loops.
+
+## Honest SDK metadata caveat
+
+Entity-kind protection and custom-name detection work natively on all hosts. Dropped-item
+material protection and tamed-pet detection are best-effort and require host-provided
+entity metadata: dropped-item material lookup reads entity PDC keys `item`, `item_type` or
+`item_id`, and tame detection reads PDC keys `tamed`, `owner`, `trusted`, `tameable` or
+`sitting`. When the host does not expose that PDC metadata, only the entity kind
+`minecraft:item` is matched for drops and tame detection is unavailable. The default sweep
+target is therefore the safe entity/item kinds (vanilla mobs and `minecraft:item` drops), not
+arbitrary modded entities.
 
 ## Commands
 
@@ -31,9 +49,9 @@ Root command `/clearlag`, alias `/lagg`, permission node `clearlag.admin` (conso
 | Command | Description |
 | --- | --- |
 | `/clearlag` or `/clearlag status` | Show enabled state, interval, thresholds, countdown and sweep statistics. |
-| `/clearlag check` | Scan loaded worlds and report tracked entity/item counts plus hotspot chunks. |
+| `/clearlag check` | Report incrementally tracked entity/item counts plus hotspot chunks. |
 | `/clearlag clear [items\|mobs\|all]` | Manual whitelist-respecting sweep (default `all`). |
-| `/clearlag whitelist add <id>` | Add an entity kind or item id to the whitelist and persist it. |
+| `/clearlag whitelist add <id>` | Add an entity kind, item id or namespace wildcard (`modid:*`) and persist it. |
 | `/clearlag whitelist remove <id>` | Remove an entry from the whitelist and persist it. |
 | `/clearlag whitelist list` | List whitelisted identifiers. |
 | `/clearlag reload` | Reload `clearlag.toml` from `ConfigStore`. |
@@ -52,6 +70,8 @@ protect_named_entities = true
 protect_tamed_pets = true
 hotspot_limit = 5
 broadcast_events = true
+max_removals_per_tick = 128
+clearable_modded_mobs = []
 whitelist = [
   "minecraft:nether_star",
   "minecraft:shulker_box",
@@ -67,9 +87,10 @@ whitelist = [
 ]
 ```
 
-Values are normalized on load: the interval is at least 1 second, thresholds at least 1,
-warning countdowns are sorted/deduplicated, and whitelist keys are lowercased with an implicit
-`minecraft:` namespace.
+Values are normalized on load: the interval is at least 1 second, thresholds and
+`max_removals_per_tick` at least 1, warning countdowns are sorted/deduplicated, and whitelist
+keys plus `clearable_modded_mobs` entries are lowercased with an implicit `minecraft:`
+namespace. A `modid:*` entry matches every identifier in that namespace.
 
 ## Sunrise plugin SDK
 
@@ -83,8 +104,8 @@ warning countdowns are sorted/deduplicated, and whitelist keys are lowercased wi
 | Soft dependencies | none |
 
 The service is exported through `ServiceRegistry` and exposes `check`, `clear`, `clear_smart`,
-`config`, `status`, `whitelist_add`, `whitelist_remove`, `whitelist_list`, `reload` and
-`persist` for other plugins and tests.
+`observe_spawn`, `observe_death`, `forget_chunk`, `config`, `status`, `whitelist_add`,
+`whitelist_remove`, `whitelist_list`, `reload` and `persist` for other plugins and tests.
 
 ## Tests and verification
 
@@ -97,9 +118,10 @@ sunrise-plugin bench . --ticks 5 --events-per-tick 4
 sunrise-plugin pack . sunrise-clearlag.smod --release --locked
 ```
 
-The unit tests cover pure config/engine logic; the integration tests boot the plugin in
-`LiveServerHost`, spawn/remove real mock entities, dispatch commands, exercise whitelist
-persistence, reload, permission denial and the fixed-rate scheduler.
+The unit tests cover pure config/engine logic including budgeted sweeps, decoupled item/mob
+hotspots, modded entity protection and namespace wildcard whitelists; the integration tests
+boot the plugin in `LiveServerHost`, spawn/remove real mock entities through events, dispatch
+commands, exercise whitelist persistence, reload, permission denial and the fixed-rate scheduler.
 
 ## License
 

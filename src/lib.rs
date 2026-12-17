@@ -22,8 +22,8 @@ pub struct ClearLagPlugin {
 
 pub use config::{CONFIG_PATH, ClearLagConfig, load_config, save_config};
 pub use engine::{
-    CLEARLAG_PREFIX, ChunkKey, ChunkStats, ClearLagEngine, EntityInfo, Snapshot, SweepReport,
-    SweepTarget,
+    CLEARLAG_PREFIX, ChunkKey, ChunkStats, ClearLagEngine, EntityInfo, Snapshot, SweepPlan,
+    SweepReport, SweepTarget,
 };
 pub use sdk_plugin::{
     COMMAND_ALIAS, COMMAND_NAME, ClearLagService, PERMISSION_NODE, PLUGIN_NAME, ServiceStatus,

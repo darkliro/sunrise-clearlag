@@ -8,6 +8,7 @@ use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
 use sunrise_plugin_sdk::entity::EntityId;
 use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::entity::EntityPickupItemEvent;
 use sunrise_plugin_sdk::events::{ChunkUnloadEvent, EntityDeathEvent, EntitySpawnEvent};
 use sunrise_plugin_sdk::identity::WorldId;
 use sunrise_plugin_sdk::pdc::{NamespacedKey, PdcValue};
@@ -15,8 +16,6 @@ use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{
     MessageSink, Plugin, PluginContext, SdkError, SdkResult, ServerContext,
 };
-use sunrise_plugin_sdk::spatial::BlockPos;
-use sunrise_plugin_sdk::world_services::BoundingBox;
 
 use crate::ClearLagPlugin;
 use crate::config::{CONFIG_PATH, ClearLagConfig, load_config, normalize_key, save_config};
@@ -166,13 +165,10 @@ impl ClearLagService {
         save_config(store, &config)
     }
 
-    /// Scans loaded worlds and refreshes the tracked snapshot.
+    /// Returns a snapshot of the incrementally tracked entities without scanning worlds.
     #[must_use]
-    pub fn check(&self, server: &mut dyn ServerContext) -> Snapshot {
-        let infos = scan_worlds(server);
-        let mut state = self.lock_state();
-        state.engine.refresh(infos);
-        state.engine.snapshot()
+    pub fn check(&self, _server: &mut dyn ServerContext) -> Snapshot {
+        self.lock_state().engine.snapshot()
     }
 
     /// Manual whitelist-respecting sweep across all loaded worlds.
@@ -206,13 +202,17 @@ impl ClearLagService {
         target: SweepTarget,
         smart: bool,
     ) -> SweepReport {
-        let infos = scan_worlds(server);
-        let (plan, protected_skipped, scanned) = {
-            let mut state = self.lock_state();
-            state.engine.refresh(infos);
+        let (plan, protected_skipped, deferred, scanned) = {
+            let state = self.lock_state();
+            let budget = state.engine.config().max_removals_per_tick;
+            let planned = state.engine.plan_with_budget(target, smart, budget);
             let scanned = state.engine.tracked_count();
-            let (plan, skipped) = state.engine.plan(target, smart);
-            (plan, skipped, scanned)
+            (
+                planned.entities,
+                planned.protected_skipped,
+                planned.deferred,
+                scanned,
+            )
         };
 
         let mut by_world: BTreeMap<String, Vec<EntityInfo>> = BTreeMap::new();
@@ -242,21 +242,17 @@ impl ClearLagService {
         let mut removed_items = 0;
         let mut removed_mobs = 0;
         let mut removed_chunks: BTreeSet<(String, i32, i32)> = BTreeSet::new();
+        let mut state = self.lock_state();
         for info in &removed {
             if info.is_item() {
                 removed_items += 1;
-            } else if info.is_mob() {
+            } else if state.engine.is_mob(info) {
                 removed_mobs += 1;
             }
             removed_chunks.insert((info.world.clone(), info.chunk_x, info.chunk_z));
+            state.engine.observe_death(info.id);
         }
-
-        {
-            let mut state = self.lock_state();
-            for info in &removed {
-                state.engine.observe_death(info.id);
-            }
-        }
+        drop(state);
 
         SweepReport {
             target,
@@ -265,6 +261,7 @@ impl ClearLagService {
             removed_items,
             removed_mobs,
             protected_skipped,
+            deferred,
             chunks_affected: removed_chunks.len(),
         }
     }
@@ -330,6 +327,19 @@ fn validated_key(raw: &str) -> SdkResult<String> {
         ));
     }
     let normalized = normalize_key(raw);
+    if let Some(namespace) = normalized.strip_suffix(":*") {
+        let valid = !namespace.is_empty()
+            && !namespace.contains(':')
+            && namespace
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
+        if !valid {
+            return Err(SdkError::InvalidArgument(format!(
+                "invalid whitelist wildcard '{raw}'"
+            )));
+        }
+        return Ok(normalized);
+    }
     NamespacedKey::parse(&normalized).map_err(|err| {
         SdkError::InvalidArgument(format!("invalid whitelist identifier '{raw}': {err}"))
     })?;
@@ -361,74 +371,55 @@ fn is_item_key(key: &str) -> bool {
     matches!(key, "item" | "item_type" | "item_id")
 }
 
-fn scan_worlds(server: &mut dyn ServerContext) -> Vec<EntityInfo> {
-    let world_ids = server.world_ids();
-    let mut infos = Vec::new();
-    for world_id in world_ids {
-        let world_key = world_id.key().to_owned();
-        let mut world_infos: Vec<EntityInfo> = Vec::new();
-        server.with_world(&world_id, &mut |world| {
-            let bounds = BoundingBox::new(
-                BlockPos::new(i32::MIN, i32::MIN, i32::MIN),
-                BlockPos::new(i32::MAX, i32::MAX, i32::MAX),
-            );
-            let snapshots = world.entities_in_box(&bounds);
-            for snapshot in snapshots {
-                let mut named = false;
-                let mut tamed = false;
-                let mut item_key: Option<String> = None;
-                world.with_entity(EntityId::new(snapshot.id), &mut |entity| {
-                    named = entity.custom_name().is_some();
-                    let pdc = entity.pdc();
-                    for key in pdc.keys() {
-                        let Some(value) = pdc.get(key) else {
-                            continue;
-                        };
-                        let key_name = key.key().to_ascii_lowercase();
-                        if is_tame_key(&key_name) && pdc_value_truthy(value) {
-                            tamed = true;
-                        }
-                        if is_item_key(&key_name)
-                            && let PdcValue::String(raw) = value
-                        {
-                            let normalized = normalize_key(raw);
-                            if !normalized.is_empty() && normalized != "minecraft:" {
-                                item_key = Some(normalized);
-                            }
-                        }
-                    }
-                });
-                let chunk = snapshot.location.chunk_pos();
-                let mut info = EntityInfo::new(
-                    snapshot.id,
-                    snapshot.kind.to_string(),
-                    world_key.clone(),
-                    chunk.x,
-                    chunk.z,
-                )
-                .with_named(named)
-                .with_tamed(tamed);
-                if let Some(item_key) = item_key {
-                    info = info.with_item_key(item_key);
+fn refresh_entity_metadata(
+    server: &mut dyn ServerContext,
+    world_id: &WorldId,
+    entity_id: EntityId,
+    info: &mut EntityInfo,
+) {
+    server.with_world(world_id, &mut |world| {
+        world.with_entity(entity_id, &mut |entity| {
+            info.named = entity.custom_name().is_some();
+            let pdc = entity.pdc();
+            for key in pdc.keys() {
+                let Some(value) = pdc.get(key) else {
+                    continue;
+                };
+                let key_name = key.key().to_ascii_lowercase();
+                if is_tame_key(&key_name) && pdc_value_truthy(value) {
+                    info.tamed = true;
                 }
-                world_infos.push(info);
+                if is_item_key(&key_name)
+                    && let PdcValue::String(raw) = value
+                {
+                    let normalized = normalize_key(raw);
+                    if !normalized.is_empty() && normalized != "minecraft:" {
+                        info.item_key = Some(normalized);
+                    }
+                }
             }
         });
-        infos.extend(world_infos);
-    }
-    infos
+    });
 }
 
 #[must_use]
 pub fn format_report(report: &SweepReport) -> String {
-    format!(
+    let base = format!(
         "{CLEARLAG_PREFIX} Removed {} entities ({} items, {} mobs) across {} chunk(s); skipped {} protected.",
         report.removed_total(),
         report.removed_items,
         report.removed_mobs,
         report.chunks_affected,
         report.protected_skipped
-    )
+    );
+    if report.deferred > 0 {
+        format!(
+            "{base} {} deferred by per-tick removal budget.",
+            report.deferred
+        )
+    } else {
+        base
+    }
 }
 
 #[must_use]
@@ -559,21 +550,27 @@ impl Plugin for ClearLagPlugin {
         ctx.register_service(Arc::clone(&self.service))?;
 
         let service = Arc::clone(&self.service);
-        ctx.subscribe::<EntitySpawnEvent>(EventPriority::Normal, move |event, _server| {
+        ctx.subscribe::<EntitySpawnEvent>(EventPriority::Normal, move |event, server| {
             let chunk = event.location.chunk_pos();
-            let info = EntityInfo::new(
+            let mut info = EntityInfo::new(
                 event.entity_id.as_u64(),
                 event.entity_type.to_string(),
                 event.location.world.key(),
                 chunk.x,
                 chunk.z,
             );
+            refresh_entity_metadata(server, &event.location.world, event.entity_id, &mut info);
             service.observe_spawn(info);
         });
 
         let service = Arc::clone(&self.service);
         ctx.subscribe::<EntityDeathEvent>(EventPriority::Normal, move |event, _server| {
             service.observe_death(event.entity_id.as_u64());
+        });
+
+        let service = Arc::clone(&self.service);
+        ctx.subscribe::<EntityPickupItemEvent>(EventPriority::Normal, move |event, _server| {
+            service.observe_death(event.item_entity_id.as_u64());
         });
 
         let service = Arc::clone(&self.service);
@@ -859,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_reads_pdc_tamed_and_item_metadata() -> SdkResult<()> {
+    fn spawn_events_read_pdc_tamed_and_item_metadata() -> SdkResult<()> {
         let mut host = LiveServerHost::new();
         let world_id = WorldId::new("overworld")?;
         host.server_mut()
@@ -919,6 +916,22 @@ mod tests {
         let mut manager = PluginManager::new();
         manager.register(Box::new(ClearLagPlugin::new()))?;
         manager.enable_plugin(PLUGIN_NAME, &mut host)?;
+
+        let mut wolf_event = EntitySpawnEvent {
+            entity_id: wolf_id,
+            entity_type: NamespacedKey::minecraft("wolf")?,
+            location: Location::at(world_id.clone(), 4.5, 64.0, 8.5),
+            cancelled: false,
+        };
+        sunrise_plugin_sdk::event::dispatch_event_observe(&mut host, &mut wolf_event)?;
+        let mut item_event = EntitySpawnEvent {
+            entity_id: star_id,
+            entity_type: NamespacedKey::minecraft("item")?,
+            location: Location::at(world_id, 4.5, 64.0, 8.5),
+            cancelled: false,
+        };
+        sunrise_plugin_sdk::event::dispatch_event_observe(&mut host, &mut item_event)?;
+
         let service = host.services().require::<ClearLagService>()?;
         let snapshot = service.check(&mut host);
         assert_eq!(snapshot.total_items, 1);

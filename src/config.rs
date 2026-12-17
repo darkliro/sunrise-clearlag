@@ -32,6 +32,8 @@ pub struct ClearLagConfig {
     pub protect_tamed_pets: bool,
     pub hotspot_limit: usize,
     pub broadcast_events: bool,
+    pub max_removals_per_tick: usize,
+    pub clearable_modded_mobs: Vec<String>,
     pub whitelist: Vec<String>,
 }
 
@@ -47,6 +49,8 @@ impl Default for ClearLagConfig {
             protect_tamed_pets: true,
             hotspot_limit: 5,
             broadcast_events: true,
+            max_removals_per_tick: 128,
+            clearable_modded_mobs: Vec::new(),
             whitelist: DEFAULT_WHITELIST
                 .iter()
                 .map(|id| (*id).to_owned())
@@ -66,32 +70,54 @@ pub fn normalize_key(raw: &str) -> String {
     }
 }
 
+fn normalized_list(entries: Vec<String>) -> Vec<String> {
+    let mut normalized: Vec<String> = entries
+        .iter()
+        .map(|id| normalize_key(id))
+        .filter(|id| !id.is_empty() && id != "minecraft:")
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+fn list_contains(entries: &[String], id: &str) -> bool {
+    let key = normalize_key(id);
+    if entries.binary_search(&key).is_ok() {
+        return true;
+    }
+    let Some((namespace, _)) = key.split_once(':') else {
+        return false;
+    };
+    let wildcard = format!("{namespace}:*");
+    entries.binary_search(&wildcard).is_ok()
+}
+
 impl ClearLagConfig {
-    /// Clamps numeric fields and canonicalizes the whitelist.
+    /// Clamps numeric fields and canonicalizes the whitelist and modded-mob lists.
     #[must_use]
     pub fn normalized(mut self) -> Self {
         self.sweep_interval_seconds = self.sweep_interval_seconds.max(1);
         self.chunk_item_threshold = self.chunk_item_threshold.max(1);
         self.chunk_entity_threshold = self.chunk_entity_threshold.max(1);
         self.hotspot_limit = self.hotspot_limit.max(1);
+        self.max_removals_per_tick = self.max_removals_per_tick.max(1);
         self.warning_seconds.retain(|seconds| *seconds > 0);
         self.warning_seconds.sort_unstable_by(|a, b| b.cmp(a));
         self.warning_seconds.dedup();
-        self.whitelist = self
-            .whitelist
-            .iter()
-            .map(|id| normalize_key(id))
-            .filter(|id| !id.is_empty() && id != "minecraft:")
-            .collect();
-        self.whitelist.sort();
-        self.whitelist.dedup();
+        self.whitelist = normalized_list(self.whitelist);
+        self.clearable_modded_mobs = normalized_list(self.clearable_modded_mobs);
         self
     }
 
     #[must_use]
     pub fn whitelist_contains(&self, id: &str) -> bool {
-        let key = normalize_key(id);
-        self.whitelist.binary_search(&key).is_ok()
+        list_contains(&self.whitelist, id)
+    }
+
+    #[must_use]
+    pub fn clearable_modded_contains(&self, id: &str) -> bool {
+        list_contains(&self.clearable_modded_mobs, id)
     }
 }
 
@@ -124,6 +150,8 @@ mod tests {
         assert!(config.enabled);
         assert_eq!(config.sweep_interval_seconds, 300);
         assert_eq!(config.warning_seconds, vec![60, 10]);
+        assert_eq!(config.max_removals_per_tick, 128);
+        assert!(config.clearable_modded_mobs.is_empty());
         assert!(config.whitelist_contains("nether_star"));
         assert!(config.whitelist_contains("minecraft:shulker_box"));
         assert!(config.whitelist.windows(2).all(|pair| pair[0] <= pair[1]));
@@ -137,6 +165,8 @@ mod tests {
             chunk_item_threshold: 0,
             chunk_entity_threshold: 0,
             hotspot_limit: 0,
+            max_removals_per_tick: 0,
+            clearable_modded_mobs: vec![" GREGTECH:* ".to_owned(), "gregtech:*".to_owned()],
             whitelist: vec![
                 " DIAMOND ".to_owned(),
                 "minecraft:diamond".to_owned(),
@@ -150,11 +180,31 @@ mod tests {
         assert_eq!(config.chunk_item_threshold, 1);
         assert_eq!(config.chunk_entity_threshold, 1);
         assert_eq!(config.hotspot_limit, 1);
+        assert_eq!(config.max_removals_per_tick, 1);
+        assert_eq!(config.clearable_modded_mobs, vec!["gregtech:*".to_owned()]);
         assert_eq!(
             config.whitelist,
             vec!["custom:thing".to_owned(), "minecraft:diamond".to_owned()]
         );
         Ok(())
+    }
+
+    #[test]
+    fn namespace_wildcards_match_whole_namespace() {
+        let config = ClearLagConfig {
+            whitelist: vec!["gregtech:*".to_owned(), "minecraft:diamond".to_owned()],
+            clearable_modded_mobs: vec!["create:*".to_owned()],
+            ..ClearLagConfig::default()
+        }
+        .normalized();
+        assert!(config.whitelist_contains("gregtech:ore"));
+        assert!(config.whitelist_contains("GREGTECH:INGOT"));
+        assert!(config.whitelist_contains("gregtech:*"));
+        assert!(config.whitelist_contains("minecraft:diamond"));
+        assert!(!config.whitelist_contains("minecraft:stone"));
+        assert!(!config.whitelist_contains("create:contraption"));
+        assert!(config.clearable_modded_contains("create:zombie"));
+        assert!(!config.clearable_modded_contains("gregtech:monster"));
     }
 
     #[test]

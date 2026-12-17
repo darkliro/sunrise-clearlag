@@ -50,7 +50,7 @@ pub struct ChunkKey {
     pub z: i32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntityInfo {
     pub id: u64,
     pub kind: String,
@@ -115,9 +115,12 @@ impl EntityInfo {
         normalize_key(&self.kind) == "minecraft:item"
     }
 
+    /// Conservative default: only known vanilla `minecraft:` mobs count as mobs; modded entities
+    /// stay protected unless explicitly listed in `clearable_modded_mobs`.
     #[must_use]
     pub fn is_mob(&self) -> bool {
-        !self.is_item() && !is_technical_kind(&self.kind)
+        let kind = normalize_key(&self.kind);
+        kind.starts_with("minecraft:") && !self.is_item() && !is_technical_kind(&kind)
     }
 }
 
@@ -202,6 +205,7 @@ pub struct SweepReport {
     pub removed_items: usize,
     pub removed_mobs: usize,
     pub protected_skipped: usize,
+    pub deferred: usize,
     pub chunks_affected: usize,
 }
 
@@ -212,9 +216,25 @@ impl SweepReport {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepPlan {
+    pub entities: Vec<EntityInfo>,
+    pub protected_skipped: usize,
+    pub deferred: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ChunkIndex {
+    ids: BTreeSet<u64>,
+    items: usize,
+    mobs: usize,
+    protected: usize,
+}
+
 pub struct ClearLagEngine {
     config: ClearLagConfig,
     tracked: BTreeMap<u64, EntityInfo>,
+    chunks: BTreeMap<ChunkKey, ChunkIndex>,
 }
 
 impl ClearLagEngine {
@@ -223,6 +243,7 @@ impl ClearLagEngine {
         Self {
             config: config.normalized(),
             tracked: BTreeMap::new(),
+            chunks: BTreeMap::new(),
         }
     }
 
@@ -233,6 +254,7 @@ impl ClearLagEngine {
 
     pub fn set_config(&mut self, config: ClearLagConfig) {
         self.config = config.normalized();
+        self.rebuild_index();
     }
 
     #[must_use]
@@ -241,23 +263,49 @@ impl ClearLagEngine {
     }
 
     pub fn observe_spawn(&mut self, info: EntityInfo) {
+        if let Some(previous) = self.tracked.get(&info.id) {
+            let previous = previous.clone();
+            self.unindex(&previous);
+        }
+        self.index(&info);
         self.tracked.insert(info.id, info);
     }
 
     pub fn observe_death(&mut self, id: u64) {
-        self.tracked.remove(&id);
+        if let Some(info) = self.tracked.remove(&id) {
+            self.unindex(&info);
+        }
     }
 
     pub fn forget_chunk(&mut self, world: &str, chunk_x: i32, chunk_z: i32) {
-        let world = world.trim().to_ascii_lowercase();
-        self.tracked.retain(|_, info| {
-            !(info.world == world && info.chunk_x == chunk_x && info.chunk_z == chunk_z)
-        });
+        let key = ChunkKey {
+            world: world.trim().to_ascii_lowercase(),
+            x: chunk_x,
+            z: chunk_z,
+        };
+        if let Some(index) = self.chunks.remove(&key) {
+            for id in index.ids {
+                self.tracked.remove(&id);
+            }
+        }
     }
 
     /// Replaces the tracked set with an authoritative scan of the loaded worlds.
     pub fn refresh(&mut self, infos: Vec<EntityInfo>) {
         self.tracked = infos.into_iter().map(|info| (info.id, info)).collect();
+        self.rebuild_index();
+    }
+
+    #[must_use]
+    pub fn is_mob(&self, info: &EntityInfo) -> bool {
+        if info.is_mob() {
+            return true;
+        }
+        if info.is_item() {
+            return false;
+        }
+        let kind = normalize_key(&info.kind);
+        !kind.starts_with("minecraft:") && self.config.clearable_modded_contains(&kind)
     }
 
     /// Applies the configured whitelist, named/tamed protection and player guard.
@@ -285,27 +333,76 @@ impl ClearLagEngine {
         false
     }
 
-    fn chunk_stats(&self) -> BTreeMap<ChunkKey, ChunkStats> {
-        let mut chunks: BTreeMap<ChunkKey, ChunkStats> = BTreeMap::new();
-        for info in self.tracked.values() {
-            let key = info.chunk_key();
-            let stats = chunks.entry(key).or_insert_with(|| ChunkStats {
-                world: info.world.clone(),
-                x: info.chunk_x,
-                z: info.chunk_z,
-                ..ChunkStats::default()
-            });
-            stats.entities += 1;
-            if info.is_item() {
-                stats.items += 1;
-            } else if info.is_mob() {
-                stats.mobs += 1;
+    fn rebuild_index(&mut self) {
+        self.chunks.clear();
+        let tracked = std::mem::take(&mut self.tracked);
+        for (id, info) in tracked {
+            self.index(&info);
+            self.tracked.insert(id, info);
+        }
+    }
+
+    fn index(&mut self, info: &EntityInfo) {
+        let key = info.chunk_key();
+        let item = info.is_item();
+        let mob = self.is_mob(info);
+        let protected = self.is_protected(info);
+        let index = self.chunks.entry(key).or_default();
+        index.ids.insert(info.id);
+        if item {
+            index.items += 1;
+        } else if mob {
+            index.mobs += 1;
+        }
+        if protected {
+            index.protected += 1;
+        }
+    }
+
+    fn unindex(&mut self, info: &EntityInfo) {
+        let key = info.chunk_key();
+        let item = info.is_item();
+        let mob = self.is_mob(info);
+        let protected = self.is_protected(info);
+        let mut remove_chunk = false;
+        if let Some(index) = self.chunks.get_mut(&key)
+            && index.ids.remove(&info.id)
+        {
+            if item {
+                index.items = index.items.saturating_sub(1);
+            } else if mob {
+                index.mobs = index.mobs.saturating_sub(1);
             }
-            if self.is_protected(info) {
-                stats.protected += 1;
+            if protected {
+                index.protected = index.protected.saturating_sub(1);
+            }
+            if index.ids.is_empty() {
+                remove_chunk = true;
             }
         }
-        chunks
+        if remove_chunk {
+            self.chunks.remove(&key);
+        }
+    }
+
+    fn chunk_stats(&self) -> BTreeMap<ChunkKey, ChunkStats> {
+        self.chunks
+            .iter()
+            .map(|(key, index)| {
+                (
+                    key.clone(),
+                    ChunkStats {
+                        world: key.world.clone(),
+                        x: key.x,
+                        z: key.z,
+                        items: index.items,
+                        mobs: index.mobs,
+                        entities: index.ids.len(),
+                        protected: index.protected,
+                    },
+                )
+            })
+            .collect()
     }
 
     fn is_hotspot(&self, stats: &ChunkStats, target: SweepTarget) -> bool {
@@ -361,15 +458,10 @@ impl ClearLagEngine {
         let mut total_items = 0;
         let mut total_mobs = 0;
         let mut protected_entities = 0;
-        for info in self.tracked.values() {
-            if info.is_item() {
-                total_items += 1;
-            } else if info.is_mob() {
-                total_mobs += 1;
-            }
-            if self.is_protected(info) {
-                protected_entities += 1;
-            }
+        for index in self.chunks.values() {
+            total_items += index.items;
+            total_mobs += index.mobs;
+            protected_entities += index.protected;
         }
         Snapshot {
             total_items,
@@ -381,27 +473,72 @@ impl ClearLagEngine {
         }
     }
 
-    /// Computes the removal plan. Smart plans only touch hotspot chunks; manual plans touch all
-    /// loaded tracked entities matching `target`.
+    /// Computes the removal plan with an explicit removal budget.
+    /// Smart sweeps decouple item and mob hotspots: an item-only hotspot never sweeps mobs and a
+    /// mob-only hotspot never sweeps dropped items.
     #[must_use]
-    pub fn plan(&self, target: SweepTarget, smart: bool) -> (Vec<EntityInfo>, usize) {
-        let hotspot_chunks = self.hotspot_chunks(target, smart);
-        let mut plan = Vec::new();
-        let mut protected_skipped = 0;
+    pub fn plan_with_budget(&self, target: SweepTarget, smart: bool, budget: usize) -> SweepPlan {
+        let chunks = self.chunk_stats();
+        let item_hotspots: BTreeSet<ChunkKey> = if smart {
+            chunks
+                .iter()
+                .filter(|(_, stats)| stats.items >= self.config.chunk_item_threshold)
+                .map(|(key, _)| key.clone())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mob_hotspots: BTreeSet<ChunkKey> = if smart {
+            chunks
+                .iter()
+                .filter(|(_, stats)| stats.mobs >= self.config.chunk_entity_threshold)
+                .map(|(key, _)| key.clone())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        let mut plan = SweepPlan::default();
         for info in self.tracked.values() {
-            if !target.matches(info) {
+            let item = info.is_item();
+            let mob = self.is_mob(info);
+            let targeted = match target {
+                SweepTarget::Items => item,
+                SweepTarget::Mobs => mob,
+                SweepTarget::All => item || mob,
+            };
+            if !targeted {
                 continue;
             }
-            if smart && !hotspot_chunks.contains(&info.chunk_key()) {
-                continue;
+            if smart {
+                let key = info.chunk_key();
+                let hotspot = if item {
+                    item_hotspots.contains(&key)
+                } else {
+                    mob_hotspots.contains(&key)
+                };
+                if !hotspot {
+                    continue;
+                }
             }
             if self.is_protected(info) {
-                protected_skipped += 1;
+                plan.protected_skipped += 1;
                 continue;
             }
-            plan.push(info.clone());
+            if plan.entities.len() >= budget {
+                plan.deferred += 1;
+                continue;
+            }
+            plan.entities.push(info.clone());
         }
-        (plan, protected_skipped)
+        plan
+    }
+
+    /// Convenience wrapper for callers that only need the per-sweep budgeted plan.
+    #[must_use]
+    pub fn plan(&self, target: SweepTarget, smart: bool) -> (Vec<EntityInfo>, usize) {
+        let plan = self.plan_with_budget(target, smart, self.config.max_removals_per_tick);
+        (plan.entities, plan.protected_skipped)
     }
 }
 
@@ -439,6 +576,60 @@ mod tests {
         assert!(info(4, "minecraft:item", 0, 0).is_item());
         assert!(info(5, "minecraft:zombie", 0, 0).is_mob());
         assert!(info(6, "minecraft:sheep", 0, 0).is_mob());
+    }
+
+    #[test]
+    fn modded_entities_are_protected_unless_explicitly_clearable() {
+        let engine = ClearLagEngine::new(ClearLagConfig::default());
+        let contraption = info(1, "create:contraption", 0, 0);
+        let seat = info(2, "create:seat", 0, 0);
+        let train = info(3, "create:train", 0, 0);
+        let modded_mob = info(4, "gregtech:monster", 0, 0);
+        for entity in [&contraption, &seat, &train, &modded_mob] {
+            assert!(!entity.is_mob());
+            assert!(!engine.is_mob(entity));
+            assert!(!engine.is_protected(entity));
+        }
+
+        let mut configured = ClearLagEngine::new(ClearLagConfig {
+            clearable_modded_mobs: vec!["gregtech:*".to_owned()],
+            ..ClearLagConfig::default()
+        });
+        configured.refresh(vec![
+            contraption.clone(),
+            seat.clone(),
+            train.clone(),
+            modded_mob.clone(),
+        ]);
+        assert!(configured.is_mob(&modded_mob));
+        assert!(!configured.is_mob(&contraption));
+        let (plan, _) = configured.plan(SweepTarget::All, false);
+        assert_eq!(
+            plan.iter().map(|entity| entity.id).collect::<Vec<_>>(),
+            vec![4]
+        );
+    }
+
+    #[test]
+    fn gregtech_wildcard_whitelist_protects_modded_items_and_mobs() {
+        let mut engine = ClearLagEngine::new(ClearLagConfig {
+            clearable_modded_mobs: vec!["gregtech:*".to_owned()],
+            whitelist: vec!["gregtech:*".to_owned()],
+            ..ClearLagConfig::default()
+        });
+        engine.refresh(vec![
+            info(1, "gregtech:monster", 0, 0),
+            info(2, "minecraft:item", 0, 0).with_item_key("gregtech:ore"),
+            info(3, "create:contraption", 0, 0),
+        ]);
+        assert!(engine.is_protected(&info(1, "gregtech:monster", 0, 0)));
+        assert!(
+            engine.is_protected(&info(2, "minecraft:item", 0, 0).with_item_key("gregtech:ore"))
+        );
+        assert!(!engine.is_protected(&info(3, "create:contraption", 0, 0)));
+        let (plan, skipped) = engine.plan(SweepTarget::All, false);
+        assert!(plan.is_empty());
+        assert_eq!(skipped, 2);
     }
 
     #[test]
@@ -509,6 +700,71 @@ mod tests {
     }
 
     #[test]
+    fn smart_plan_decouples_item_and_mob_hotspots() {
+        let config = ClearLagConfig {
+            chunk_item_threshold: 2,
+            chunk_entity_threshold: 2,
+            ..ClearLagConfig::default()
+        };
+        let mut engine = ClearLagEngine::new(config);
+        engine.refresh(vec![
+            info(1, "minecraft:item", 0, 0).with_item_key("minecraft:dirt"),
+            info(2, "minecraft:item", 0, 0).with_item_key("minecraft:dirt"),
+            info(3, "minecraft:zombie", 0, 0),
+            info(4, "minecraft:item", 1, 0).with_item_key("minecraft:dirt"),
+            info(5, "minecraft:zombie", 1, 0),
+            info(6, "minecraft:zombie", 1, 0),
+        ]);
+
+        let plan = engine.plan_with_budget(SweepTarget::All, true, 128);
+        let mut ids = plan
+            .entities
+            .iter()
+            .map(|entity| entity.id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 5, 6]);
+        assert_eq!(plan.protected_skipped, 0);
+    }
+
+    #[test]
+    fn plan_respects_removal_budget_and_reports_deferred() {
+        let config = ClearLagConfig {
+            max_removals_per_tick: 2,
+            ..ClearLagConfig::default()
+        };
+        let mut engine = ClearLagEngine::new(config);
+        engine.refresh(
+            (1..=5)
+                .map(|id| info(id, "minecraft:item", 0, 0).with_item_key("minecraft:dirt"))
+                .collect(),
+        );
+        let plan = engine.plan_with_budget(SweepTarget::All, false, 2);
+        assert_eq!(
+            plan.entities
+                .iter()
+                .map(|entity| entity.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(plan.deferred, 3);
+
+        let (default_plan, _) = engine.plan(SweepTarget::All, false);
+        assert_eq!(default_plan.len(), 2);
+        engine.observe_death(1);
+        engine.observe_death(2);
+        let plan = engine.plan_with_budget(SweepTarget::All, false, 2);
+        assert_eq!(
+            plan.entities
+                .iter()
+                .map(|entity| entity.id)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert_eq!(plan.deferred, 1);
+    }
+
+    #[test]
     fn events_update_tracker_and_forget_chunks() {
         let mut engine = ClearLagEngine::new(ClearLagConfig::default());
         engine.observe_spawn(info(1, "minecraft:zombie", 2, 3));
@@ -518,5 +774,6 @@ mod tests {
         assert_eq!(engine.tracked_count(), 1);
         engine.forget_chunk("OVERWORLD", 2, 4);
         assert_eq!(engine.tracked_count(), 0);
+        assert_eq!(engine.snapshot().chunks.len(), 0);
     }
 }
