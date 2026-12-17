@@ -1,0 +1,57 @@
+plugin_type = "ClearLagPlugin"
+
+[[cases]]
+name = "status_console"
+actions = [
+  "console_cmd clearlag status",
+  "assert_msg [ClearLag] status",
+  "console_cmd lagg status",
+  "assert_msg interval=300s",
+]
+
+[[cases]]
+name = "whitelist_roundtrip"
+actions = [
+  "console_cmd clearlag whitelist add minecraft:diamond_block",
+  "assert_msg Added minecraft:diamond_block",
+  "console_cmd clearlag whitelist list",
+  "assert_msg minecraft:diamond_block",
+  "console_cmd clearlag whitelist remove minecraft:diamond_block",
+  "assert_msg Removed minecraft:diamond_block",
+]
+
+[[cases]]
+name = "manual_clear_spawned_mobs"
+actions = [
+  "spawn_entity 0 64 0 minecraft:zombie overworld",
+  "spawn_entity 1 64 1 minecraft:zombie overworld",
+  "assert_entity_count minecraft:zombie 2 overworld",
+  "console_cmd clearlag check",
+  "assert_msg Tracked 2 entities",
+  "console_cmd clearlag clear mobs",
+  "assert_msg Removed 2 entities",
+  "assert_entity_count minecraft:zombie 0 overworld",
+]
+
+[[cases]]
+name = "whitelisted_villager_survives_clear"
+actions = [
+  "spawn_entity 0 64 0 minecraft:villager overworld",
+  "spawn_entity 2 64 2 minecraft:zombie overworld",
+  "console_cmd clearlag clear all",
+  "assert_msg Removed 1 entities",
+  "assert_entity_count minecraft:villager 1 overworld",
+  "assert_entity_count minecraft:zombie 0 overworld",
+]
+
+[[cases]]
+name = "reload_and_lifecycle"
+actions = [
+  "console_cmd clearlag reload",
+  "assert_msg Reloaded configuration",
+  "console_cmd clearlag status",
+  "assert_msg enabled=true",
+  "reload",
+  "console_cmd clearlag status",
+  "assert_msg enabled=true",
+]
