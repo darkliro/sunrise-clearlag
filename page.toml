@@ -1,0 +1,41 @@
+name = "Sunrise ClearLag"
+summary = "Incremental, budgeted entity and dropped-item cluster cleanup for modded Sunrise servers."
+description = """
+Smart entity and dropped-item cluster cleanup for heavy modded Sunrise servers.
+
+## Features
+
+- Periodic sweeps driven by the Folia `GlobalRegionScheduler`
+- Event-driven incremental tracker — no full-world scans on tick
+- Budgeted sweeps with `max_removals_per_tick`; leftovers are reported as deferred
+- Configurable warning countdowns before sweeps and decoupled per-chunk item and mob thresholds
+- Explicit modded mob classification; technical/contraption entities are never treated as mobs
+- Whitelist with entity/item identifiers, namespace wildcards, named entities, tamed pets and players
+- Configuration persisted through `ConfigStore` (`clearlag.toml`)
+- Honest metadata caveat: dropped-item material and tamed-pet detection are best-effort and rely on host PDC keys
+
+## Commands
+
+Root command `/clearlag`, alias `/lagg`, permission `clearlag.admin`
+
+- `/clearlag [status]` — show state, thresholds and sweep statistics
+- `/clearlag check` — report tracked counts and hotspot chunks
+- `/clearlag clear [items|mobs|all]` — manual whitelist-respecting sweep
+- `/clearlag whitelist <add|remove|list> ...` — manage whitelist entries
+- `/clearlag reload` — reload `clearlag.toml`
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.x (API 0.2)
+- Folia global region scheduler support
+"""
+authors = ["darkliro"]
+license = "MIT"
+homepage = "https://github.com/darkliro/sunrise-clearlag"
+issues = "https://github.com/darkliro/sunrise-clearlag/issues"
+icon = "icon.png"
+categories = ["optimization", "management"]
+
+[[screenshots]]
+path = "overview.png"
+caption = "Sunrise ClearLag overview"
