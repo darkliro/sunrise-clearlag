@@ -6,27 +6,29 @@ Smart entity and dropped-item cluster cleanup for heavy modded Sunrise servers.
 ## Features
 
 - Periodic sweeps driven by the Folia `GlobalRegionScheduler`
-- Event-driven incremental tracker — no full-world scans on tick
+- Event-driven incremental tracker — no full-world scans on tick (`EntitySpawn`, `EntityDeath`, `EntityLeaveLevel`, pickup, chunk unload)
 - Budgeted sweeps with `max_removals_per_tick`; leftovers are reported as deferred
 - Configurable warning countdowns before sweeps and decoupled per-chunk item and mob thresholds
-- Explicit modded mob classification; technical/contraption entities are never treated as mobs
-- Whitelist with entity/item identifiers, namespace wildcards, named entities, tamed pets and players
+- SDK 8.2 registry-aware `MobCategory` classification; technical/contraption entities are never treated as mobs
+- Native protection for tamed/owned entities, scoreboard-tagged entities and dropped items filtered by registry item tags
+- TPS-adaptive thresholds from `ServerMetricsHost` tick stats and world census
+- Admin-console `PanelDescriptor` for cleanup statistics and status
+- Whitelist with entity/item identifiers, namespace wildcards, named entities, tamed/owned/tagged pets and players
 - Configuration persisted through `ConfigStore` (`clearlag.toml`)
-- Honest metadata caveat: dropped-item material and tamed-pet detection are best-effort and rely on host PDC keys
 
 ## Commands
 
 Root command `/clearlag`, alias `/lagg`, permission `clearlag.admin`
 
-- `/clearlag [status]` — show state, thresholds and sweep statistics
+- `/clearlag [subcommand:choice]` — show status or run a subcommand
 - `/clearlag check` — report tracked counts and hotspot chunks
-- `/clearlag clear [items|mobs|all]` — manual whitelist-respecting sweep
-- `/clearlag whitelist <add|remove|list> ...` — manage whitelist entries
+- `/clearlag clear [target:choice]` — manual whitelist-respecting sweep (`items`, `mobs`, `all`)
+- `/clearlag whitelist add <id:string>` / `remove <id:string>` / `list` — manage whitelist entries
 - `/clearlag reload` — reload `clearlag.toml`
 
 ## Requirements
 
-- Sunrise server with Plugin SDK 8.x (API 0.2)
+- Sunrise server with Plugin SDK 8.2 (API 0.2)
 - Folia global region scheduler support
 """
 authors = ["darkliro"]

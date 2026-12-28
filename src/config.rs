@@ -20,7 +20,7 @@ pub const DEFAULT_WHITELIST: &[&str] = &[
     "minecraft:player",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClearLagConfig {
     pub enabled: bool,
@@ -30,9 +30,14 @@ pub struct ClearLagConfig {
     pub chunk_entity_threshold: usize,
     pub protect_named_entities: bool,
     pub protect_tamed_pets: bool,
+    pub protect_scoreboard_tagged: bool,
+    pub protected_item_tags: Vec<String>,
     pub hotspot_limit: usize,
     pub broadcast_events: bool,
     pub max_removals_per_tick: usize,
+    pub adaptive_thresholds: bool,
+    pub adaptive_tps_threshold: f64,
+    pub adaptive_min_factor: f64,
     pub clearable_modded_mobs: Vec<String>,
     pub whitelist: Vec<String>,
 }
@@ -47,9 +52,14 @@ impl Default for ClearLagConfig {
             chunk_entity_threshold: 32,
             protect_named_entities: true,
             protect_tamed_pets: true,
+            protect_scoreboard_tagged: true,
+            protected_item_tags: Vec::new(),
             hotspot_limit: 5,
             broadcast_events: true,
             max_removals_per_tick: 128,
+            adaptive_thresholds: true,
+            adaptive_tps_threshold: 18.0,
+            adaptive_min_factor: 0.5,
             clearable_modded_mobs: Vec::new(),
             whitelist: DEFAULT_WHITELIST
                 .iter()
@@ -70,10 +80,27 @@ pub fn normalize_key(raw: &str) -> String {
     }
 }
 
+/// Normalizes a registry tag key, accepting an optional leading `#`.
+#[must_use]
+pub fn normalize_tag_key(raw: &str) -> String {
+    normalize_key(raw.trim().trim_start_matches('#'))
+}
+
 fn normalized_list(entries: Vec<String>) -> Vec<String> {
     let mut normalized: Vec<String> = entries
         .iter()
         .map(|id| normalize_key(id))
+        .filter(|id| !id.is_empty() && id != "minecraft:")
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+fn normalized_tag_list(entries: Vec<String>) -> Vec<String> {
+    let mut normalized: Vec<String> = entries
+        .iter()
+        .map(|id| normalize_tag_key(id))
         .filter(|id| !id.is_empty() && id != "minecraft:")
         .collect();
     normalized.sort();
@@ -105,6 +132,15 @@ impl ClearLagConfig {
         self.warning_seconds.retain(|seconds| *seconds > 0);
         self.warning_seconds.sort_unstable_by(|a, b| b.cmp(a));
         self.warning_seconds.dedup();
+        if !self.adaptive_tps_threshold.is_finite() || self.adaptive_tps_threshold <= 0.0 {
+            self.adaptive_tps_threshold = 18.0;
+        }
+        self.adaptive_tps_threshold = self.adaptive_tps_threshold.clamp(1.0, 20.0);
+        if !self.adaptive_min_factor.is_finite() || self.adaptive_min_factor <= 0.0 {
+            self.adaptive_min_factor = 0.5;
+        }
+        self.adaptive_min_factor = self.adaptive_min_factor.clamp(0.1, 1.0);
+        self.protected_item_tags = normalized_tag_list(self.protected_item_tags);
         self.whitelist = normalized_list(self.whitelist);
         self.clearable_modded_mobs = normalized_list(self.clearable_modded_mobs);
         self
@@ -118,6 +154,11 @@ impl ClearLagConfig {
     #[must_use]
     pub fn clearable_modded_contains(&self, id: &str) -> bool {
         list_contains(&self.clearable_modded_mobs, id)
+    }
+
+    #[must_use]
+    pub fn protected_item_tag_contains(&self, tag: &str) -> bool {
+        list_contains(&self.protected_item_tags, &normalize_tag_key(tag))
     }
 }
 
@@ -227,6 +268,38 @@ mod tests {
         assert_eq!(reloaded.chunk_item_threshold, 12);
         assert!(reloaded.whitelist_contains("diamond"));
         Ok(())
+    }
+
+    #[test]
+    fn adaptive_fields_and_protected_tags_are_normalized() {
+        let config = ClearLagConfig {
+            adaptive_tps_threshold: 0.0,
+            adaptive_min_factor: -3.0,
+            protected_item_tags: vec![
+                " #Minecraft:Swords ".to_owned(),
+                "minecraft:swords".to_owned(),
+                "axes".to_owned(),
+            ],
+            ..ClearLagConfig::default()
+        }
+        .normalized();
+        assert_eq!(config.adaptive_tps_threshold, 18.0);
+        assert_eq!(config.adaptive_min_factor, 0.5);
+        assert_eq!(
+            config.protected_item_tags,
+            vec!["minecraft:axes".to_owned(), "minecraft:swords".to_owned()]
+        );
+        assert!(config.protected_item_tag_contains("minecraft:swords"));
+        assert!(config.protected_item_tag_contains("#minecraft:axes"));
+
+        let clamped = ClearLagConfig {
+            adaptive_tps_threshold: 99.0,
+            adaptive_min_factor: 5.0,
+            ..ClearLagConfig::default()
+        }
+        .normalized();
+        assert_eq!(clamped.adaptive_tps_threshold, 20.0);
+        assert_eq!(clamped.adaptive_min_factor, 1.0);
     }
 
     #[test]

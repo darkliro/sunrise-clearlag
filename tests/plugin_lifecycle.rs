@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use sunrise_clearlag::{ClearLagConfig, ClearLagPlugin, ClearLagService, PLUGIN_NAME, SweepTarget};
+use sunrise_clearlag::{
+    ClearLagConfig, ClearLagPlugin, ClearLagService, HostMetrics, PLUGIN_NAME, SweepTarget,
+};
 use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
 use sunrise_plugin_sdk::config::{ConfigStore, MemoryConfigStore, ScopedConfigStore};
 use sunrise_plugin_sdk::entity::EntityId;
@@ -47,6 +49,7 @@ fn announce_spawn(
         entity_id,
         entity_type: parse_kind(kind)?,
         location: Location::at(world_id.clone(), x, 64.0, z),
+        loaded_from_disk: false,
         cancelled: false,
     };
     sunrise_plugin_sdk::event::dispatch_event_observe(host, &mut event)?;
@@ -386,6 +389,7 @@ fn spawn_death_and_chunk_unload_events_update_tracker() -> SdkResult<()> {
         entity_id: zombie,
         entity_type: NamespacedKey::minecraft("zombie")?,
         location: Location::at(world_id.clone(), 2.0, 64.0, 2.0),
+        loaded_from_disk: false,
         cancelled: false,
     };
     sunrise_plugin_sdk::event::dispatch_event_observe(&mut host, &mut spawn_event)?;
@@ -406,6 +410,7 @@ fn spawn_death_and_chunk_unload_events_update_tracker() -> SdkResult<()> {
         entity_id: other,
         entity_type: NamespacedKey::minecraft("zombie")?,
         location: Location::at(world_id.clone(), 3.0, 64.0, 3.0),
+        loaded_from_disk: false,
         cancelled: false,
     };
     sunrise_plugin_sdk::event::dispatch_event_observe(&mut host, &mut spawn_other)?;
@@ -571,6 +576,72 @@ fn modded_contraptions_are_protected_and_gregtech_wildcard_whitelists() -> SdkRe
         .unwrap_or_default();
     assert_eq!(remaining, 3);
 
+    manager_disable(host, manager)?;
+    Ok(())
+}
+
+#[test]
+fn entity_leave_level_event_removes_tracked_entity() -> SdkResult<()> {
+    let (mut host, manager, world_id) = setup()?;
+    let service = host.services().require::<ClearLagService>()?;
+    let zombie = spawn(&mut host, &world_id, "zombie", 2.0, 2.0)?;
+    assert_eq!(service.status().tracked_entities, 1);
+    let mut leave = sunrise_plugin_sdk::events::EntityLeaveLevelEvent {
+        entity_id: zombie,
+        world: world_id,
+        cancelled: false,
+    };
+    sunrise_plugin_sdk::event::dispatch_event_observe(&mut host, &mut leave)?;
+    assert_eq!(service.status().tracked_entities, 0);
+    manager_disable(host, manager)?;
+    Ok(())
+}
+
+#[test]
+fn service_panel_and_adaptive_thresholds_reflect_host_metrics() -> SdkResult<()> {
+    use sunrise_plugin_sdk::server_metrics::{
+        ChunkCensus, TickStats, WorldCensus, WorldCensusEntry,
+    };
+
+    let (mut host, manager, world_id) = setup()?;
+    let service = host.services().require::<ClearLagService>()?;
+    service.replace_config(ClearLagConfig {
+        chunk_item_threshold: 64,
+        chunk_entity_threshold: 32,
+        adaptive_tps_threshold: 20.0,
+        adaptive_min_factor: 0.5,
+        ..ClearLagConfig::default()
+    });
+    service.apply_host_metrics(HostMetrics {
+        tick_stats: Some(TickStats::new(
+            20,
+            100_000_000,
+            80_000_000,
+            120_000_000,
+            95_000_000,
+            110_000_000,
+            118_000_000,
+        )),
+        world_census: WorldCensus::new(vec![WorldCensusEntry::new(
+            world_id.clone(),
+            ChunkCensus::new(7, 1, 90, 2),
+        )]),
+    });
+    spawn(&mut host, &world_id, "zombie", 0.5, 0.5)?;
+
+    let adaptive = service.effective_thresholds();
+    assert!(adaptive.triggered);
+    assert_eq!(adaptive.effective.item, 32);
+    assert_eq!(adaptive.effective.entity, 16);
+    let panel = service.panel_descriptor();
+    assert_eq!(panel.id, PLUGIN_NAME);
+    assert_eq!(panel.title.to_plain_text(), "Sunrise ClearLag");
+    assert!(
+        panel
+            .widgets
+            .iter()
+            .any(|widget| matches!(widget, sunrise_plugin_sdk::admin_panel::PanelWidget::Metric { label, value, .. } if label == "census_entities" && *value == 90.0))
+    );
     manager_disable(host, manager)?;
     Ok(())
 }

@@ -2,9 +2,84 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::config::{ClearLagConfig, normalize_key};
+use sunrise_plugin_sdk::tags::MobCategory;
+
+use crate::config::{ClearLagConfig, normalize_key, normalize_tag_key};
 
 pub const CLEARLAG_PREFIX: &str = "[ClearLag]";
+
+/// Effective item and mob cluster thresholds for one sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Thresholds {
+    pub item: usize,
+    pub entity: usize,
+}
+
+impl Thresholds {
+    #[must_use]
+    pub fn from_config(config: &ClearLagConfig) -> Self {
+        Self {
+            item: config.chunk_item_threshold,
+            entity: config.chunk_entity_threshold,
+        }
+    }
+}
+
+/// TPS-triggered adaptive thresholds derived from host tick timing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptiveThresholds {
+    pub tps: Option<f64>,
+    pub base: Thresholds,
+    pub effective: Thresholds,
+    pub triggered: bool,
+}
+
+/// Tightens cluster thresholds when the host reports TPS below the configured trigger.
+#[must_use]
+pub fn adaptive_thresholds(
+    config: &ClearLagConfig,
+    average_tick_nanos: Option<u64>,
+) -> AdaptiveThresholds {
+    let base = Thresholds::from_config(config);
+    let tps = average_tick_nanos
+        .filter(|nanos| *nanos > 0)
+        .map(|nanos| 1_000_000_000.0 / nanos as f64);
+    let Some(tps) = tps else {
+        return AdaptiveThresholds {
+            tps: None,
+            base,
+            effective: base,
+            triggered: false,
+        };
+    };
+    if !config.adaptive_thresholds || tps >= config.adaptive_tps_threshold {
+        return AdaptiveThresholds {
+            tps: Some(tps),
+            base,
+            effective: base,
+            triggered: false,
+        };
+    }
+    let ratio = (tps / config.adaptive_tps_threshold).clamp(config.adaptive_min_factor, 1.0);
+    let scaled = |value: usize| -> usize {
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let scaled = (value as f64 * ratio).round() as usize;
+        scaled.max(1)
+    };
+    AdaptiveThresholds {
+        tps: Some(tps),
+        base,
+        effective: Thresholds {
+            item: scaled(base.item),
+            entity: scaled(base.entity),
+        },
+        triggered: true,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SweepTarget {
@@ -58,8 +133,12 @@ pub struct EntityInfo {
     pub chunk_x: i32,
     pub chunk_z: i32,
     pub item_key: Option<String>,
+    pub item_tags: Vec<String>,
     pub named: bool,
     pub tamed: bool,
+    pub owner_uuid: Option<String>,
+    pub scoreboard_tags: Vec<String>,
+    pub mob_category: Option<MobCategory>,
 }
 
 impl EntityInfo {
@@ -78,14 +157,37 @@ impl EntityInfo {
             chunk_x,
             chunk_z,
             item_key: None,
+            item_tags: Vec::new(),
             named: false,
             tamed: false,
+            owner_uuid: None,
+            scoreboard_tags: Vec::new(),
+            mob_category: None,
         }
     }
 
     #[must_use]
     pub fn with_item_key(mut self, item_key: impl Into<String>) -> Self {
         self.item_key = Some(normalize_key(&item_key.into()));
+        self
+    }
+
+    #[must_use]
+    pub fn with_dropped_item(self, item_key: impl Into<String>) -> Self {
+        self.with_item_key(item_key)
+    }
+
+    #[must_use]
+    pub fn with_item_tags<I, S>(mut self, tags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.item_tags = tags
+            .into_iter()
+            .map(|tag| normalize_tag_key(tag.as_ref()))
+            .filter(|tag| !tag.is_empty() && tag != "minecraft:")
+            .collect();
         self
     }
 
@@ -98,6 +200,34 @@ impl EntityInfo {
     #[must_use]
     pub const fn with_tamed(mut self, tamed: bool) -> Self {
         self.tamed = tamed;
+        self
+    }
+
+    #[must_use]
+    pub fn with_owner_uuid(mut self, owner_uuid: impl Into<String>) -> Self {
+        self.owner_uuid = Some(owner_uuid.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_scoreboard_tag(mut self, tag: impl Into<String>) -> Self {
+        self.scoreboard_tags.push(tag.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_scoreboard_tags<I, S>(mut self, tags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.scoreboard_tags = tags.into_iter().map(Into::into).collect();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_mob_category(mut self, category: MobCategory) -> Self {
+        self.mob_category = Some(category);
         self
     }
 
@@ -115,12 +245,18 @@ impl EntityInfo {
         normalize_key(&self.kind) == "minecraft:item"
     }
 
-    /// Conservative default: only known vanilla `minecraft:` mobs count as mobs; modded entities
-    /// stay protected unless explicitly listed in `clearable_modded_mobs`.
+    /// Uses the host registry `MobCategory` when provided, otherwise falls back to the
+    /// conservative vanilla-only mob classification.
     #[must_use]
     pub fn is_mob(&self) -> bool {
+        if self.is_item() {
+            return false;
+        }
+        if let Some(category) = self.mob_category {
+            return category.is_mob() && !is_technical_kind(&self.kind);
+        }
         let kind = normalize_key(&self.kind);
-        kind.starts_with("minecraft:") && !self.is_item() && !is_technical_kind(&kind)
+        kind.starts_with("minecraft:") && !is_technical_kind(&kind)
     }
 }
 
@@ -298,17 +434,20 @@ impl ClearLagEngine {
 
     #[must_use]
     pub fn is_mob(&self, info: &EntityInfo) -> bool {
-        if info.is_mob() {
-            return true;
-        }
         if info.is_item() {
             return false;
+        }
+        if info.mob_category.is_some() {
+            return info.is_mob();
+        }
+        if info.is_mob() {
+            return true;
         }
         let kind = normalize_key(&info.kind);
         !kind.starts_with("minecraft:") && self.config.clearable_modded_contains(&kind)
     }
 
-    /// Applies the configured whitelist, named/tamed protection and player guard.
+    /// Applies the configured whitelist, named/tamed/owned/tagged protection and player guard.
     #[must_use]
     pub fn is_protected(&self, info: &EntityInfo) -> bool {
         let kind = normalize_key(&info.kind);
@@ -324,10 +463,21 @@ impl ClearLagEngine {
         {
             return true;
         }
+        if info.is_item()
+            && info
+                .item_tags
+                .iter()
+                .any(|tag| self.config.protected_item_tag_contains(tag))
+        {
+            return true;
+        }
         if self.config.protect_named_entities && info.named {
             return true;
         }
-        if self.config.protect_tamed_pets && info.tamed {
+        if self.config.protect_tamed_pets && (info.tamed || info.owner_uuid.is_some()) {
+            return true;
+        }
+        if self.config.protect_scoreboard_tagged && !info.scoreboard_tags.is_empty() {
             return true;
         }
         false
@@ -405,24 +555,31 @@ impl ClearLagEngine {
             .collect()
     }
 
-    fn is_hotspot(&self, stats: &ChunkStats, target: SweepTarget) -> bool {
+    fn is_hotspot(&self, stats: &ChunkStats, target: SweepTarget, thresholds: Thresholds) -> bool {
         match target {
-            SweepTarget::Items => stats.items >= self.config.chunk_item_threshold,
-            SweepTarget::Mobs => stats.mobs >= self.config.chunk_entity_threshold,
-            SweepTarget::All => {
-                stats.items >= self.config.chunk_item_threshold
-                    || stats.mobs >= self.config.chunk_entity_threshold
-            }
+            SweepTarget::Items => stats.items >= thresholds.item,
+            SweepTarget::Mobs => stats.mobs >= thresholds.entity,
+            SweepTarget::All => stats.items >= thresholds.item || stats.mobs >= thresholds.entity,
         }
     }
 
     #[must_use]
     pub fn hotspot_chunks(&self, target: SweepTarget, smart: bool) -> BTreeSet<ChunkKey> {
+        self.hotspot_chunks_with_thresholds(target, smart, Thresholds::from_config(&self.config))
+    }
+
+    #[must_use]
+    pub fn hotspot_chunks_with_thresholds(
+        &self,
+        target: SweepTarget,
+        smart: bool,
+        thresholds: Thresholds,
+    ) -> BTreeSet<ChunkKey> {
         let chunks = self.chunk_stats();
         if smart {
             chunks
                 .iter()
-                .filter(|(_, stats)| self.is_hotspot(stats, target))
+                .filter(|(_, stats)| self.is_hotspot(stats, target, thresholds))
                 .map(|(key, _)| key.clone())
                 .collect()
         } else {
@@ -432,11 +589,16 @@ impl ClearLagEngine {
 
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_with_thresholds(Thresholds::from_config(&self.config))
+    }
+
+    #[must_use]
+    pub fn snapshot_with_thresholds(&self, thresholds: Thresholds) -> Snapshot {
         let chunks_map = self.chunk_stats();
         let mut chunks: Vec<ChunkStats> = chunks_map.values().cloned().collect();
         let mut hotspots: Vec<ChunkStats> = chunks
             .iter()
-            .filter(|stats| self.is_hotspot(stats, SweepTarget::All))
+            .filter(|stats| self.is_hotspot(stats, SweepTarget::All, thresholds))
             .cloned()
             .collect();
         hotspots.sort_by(|a, b| {
@@ -478,11 +640,22 @@ impl ClearLagEngine {
     /// mob-only hotspot never sweeps dropped items.
     #[must_use]
     pub fn plan_with_budget(&self, target: SweepTarget, smart: bool, budget: usize) -> SweepPlan {
+        self.plan_with_budget_at(target, smart, budget, Thresholds::from_config(&self.config))
+    }
+
+    #[must_use]
+    pub fn plan_with_budget_at(
+        &self,
+        target: SweepTarget,
+        smart: bool,
+        budget: usize,
+        thresholds: Thresholds,
+    ) -> SweepPlan {
         let chunks = self.chunk_stats();
         let item_hotspots: BTreeSet<ChunkKey> = if smart {
             chunks
                 .iter()
-                .filter(|(_, stats)| stats.items >= self.config.chunk_item_threshold)
+                .filter(|(_, stats)| stats.items >= thresholds.item)
                 .map(|(key, _)| key.clone())
                 .collect()
         } else {
@@ -491,7 +664,7 @@ impl ClearLagEngine {
         let mob_hotspots: BTreeSet<ChunkKey> = if smart {
             chunks
                 .iter()
-                .filter(|(_, stats)| stats.mobs >= self.config.chunk_entity_threshold)
+                .filter(|(_, stats)| stats.mobs >= thresholds.entity)
                 .map(|(key, _)| key.clone())
                 .collect()
         } else {
@@ -775,5 +948,130 @@ mod tests {
         engine.forget_chunk("OVERWORLD", 2, 4);
         assert_eq!(engine.tracked_count(), 0);
         assert_eq!(engine.snapshot().chunks.len(), 0);
+    }
+
+    #[test]
+    fn protects_owned_tagged_and_tag_filtered_dropped_items() {
+        let mut engine = ClearLagEngine::new(ClearLagConfig {
+            protected_item_tags: vec!["#minecraft:swords".to_owned()],
+            ..ClearLagConfig::default()
+        });
+        let owned = info(1, "minecraft:wolf", 0, 0).with_owner_uuid("player-uuid");
+        let tagged = info(2, "minecraft:zombie", 0, 0)
+            .with_scoreboard_tag("arena_mob")
+            .with_scoreboard_tag("keep");
+        let dropped = info(3, "minecraft:item", 0, 0)
+            .with_dropped_item("minecraft:diamond_sword")
+            .with_item_tags(["minecraft:swords", "minecraft:weapons"]);
+        let plain = info(4, "minecraft:item", 0, 0)
+            .with_dropped_item("minecraft:dirt")
+            .with_item_tags(["minecraft:flowers"]);
+
+        assert!(engine.is_protected(&owned));
+        assert!(engine.is_protected(&tagged));
+        assert!(engine.is_protected(&dropped));
+        assert!(!engine.is_protected(&plain));
+
+        engine.refresh(vec![owned, tagged.clone(), dropped, plain]);
+        let plan = engine.plan_with_budget(SweepTarget::All, false, 16);
+        assert_eq!(
+            plan.entities
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![4]
+        );
+        assert_eq!(plan.protected_skipped, 3);
+
+        let untagged_engine = ClearLagEngine::new(ClearLagConfig {
+            protect_scoreboard_tagged: false,
+            ..ClearLagConfig::default()
+        });
+        assert!(!untagged_engine.is_protected(&tagged));
+    }
+
+    #[test]
+    fn registry_mob_category_filters_entities() {
+        let engine = ClearLagEngine::new(ClearLagConfig::default());
+        let hostile = info(1, "modded:monster", 0, 0).with_mob_category(MobCategory::Hostile);
+        let tamable = info(2, "minecraft:wolf", 0, 0).with_mob_category(MobCategory::Tamable);
+        let technical_override =
+            info(3, "minecraft:zombie", 0, 0).with_mob_category(MobCategory::Other);
+        assert!(engine.is_mob(&hostile));
+        assert!(engine.is_mob(&tamable));
+        assert!(!engine.is_mob(&technical_override));
+
+        let contraption = info(4, "create:contraption", 0, 0);
+        assert!(!engine.is_mob(&contraption));
+        let item = info(5, "minecraft:item", 0, 0)
+            .with_item_key("minecraft:dirt")
+            .with_mob_category(MobCategory::Other);
+        assert!(!engine.is_mob(&item));
+    }
+
+    #[test]
+    fn adaptive_thresholds_tighten_only_when_tps_drops() {
+        let config = ClearLagConfig {
+            chunk_item_threshold: 64,
+            chunk_entity_threshold: 32,
+            adaptive_tps_threshold: 20.0,
+            adaptive_min_factor: 0.5,
+            ..ClearLagConfig::default()
+        };
+        let healthy = adaptive_thresholds(&config, Some(50_000_000));
+        assert!(!healthy.triggered);
+        assert_eq!(healthy.effective, healthy.base);
+        assert_eq!(healthy.tps, Some(20.0));
+
+        let lagging = adaptive_thresholds(&config, Some(100_000_000));
+        assert!(lagging.triggered);
+        assert_eq!(lagging.tps, Some(10.0));
+        assert_eq!(
+            lagging.effective,
+            Thresholds {
+                item: 32,
+                entity: 16
+            }
+        );
+
+        let disabled = adaptive_thresholds(
+            &ClearLagConfig {
+                adaptive_thresholds: false,
+                ..config.clone()
+            },
+            Some(100_000_000),
+        );
+        assert!(!disabled.triggered);
+        assert_eq!(disabled.effective, disabled.base);
+
+        let unknown = adaptive_thresholds(&config, None);
+        assert!(!unknown.triggered);
+        assert_eq!(unknown.effective, unknown.base);
+    }
+
+    #[test]
+    fn adaptive_threshold_changes_smart_hotspot_planning() {
+        let mut engine = ClearLagEngine::new(ClearLagConfig {
+            chunk_item_threshold: 4,
+            adaptive_tps_threshold: 20.0,
+            adaptive_min_factor: 0.5,
+            ..ClearLagConfig::default()
+        });
+        engine.refresh(
+            (1..=2)
+                .map(|id| info(id, "minecraft:item", 0, 0).with_item_key("minecraft:dirt"))
+                .collect(),
+        );
+        let base = Thresholds::from_config(engine.config());
+        assert!(
+            engine
+                .plan_with_budget_at(SweepTarget::Items, true, 16, base)
+                .entities
+                .is_empty()
+        );
+        let tightened = adaptive_thresholds(engine.config(), Some(100_000_000)).effective;
+        assert_eq!(tightened.item, 2);
+        let plan = engine.plan_with_budget_at(SweepTarget::Items, true, 16, tightened);
+        assert_eq!(plan.entities.len(), 2);
     }
 }

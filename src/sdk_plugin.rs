@@ -3,24 +3,33 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
 use sunrise_plugin_sdk::entity::EntityId;
 use sunrise_plugin_sdk::event::EventPriority;
 use sunrise_plugin_sdk::events::entity::EntityPickupItemEvent;
-use sunrise_plugin_sdk::events::{ChunkUnloadEvent, EntityDeathEvent, EntitySpawnEvent};
+use sunrise_plugin_sdk::events::{
+    ChunkUnloadEvent, EntityDeathEvent, EntityLeaveLevelEvent, EntitySpawnEvent,
+};
 use sunrise_plugin_sdk::identity::WorldId;
+use sunrise_plugin_sdk::item::MaterialId;
 use sunrise_plugin_sdk::pdc::{NamespacedKey, PdcValue};
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::prelude::{
     MessageSink, Plugin, PluginContext, SdkError, SdkResult, ServerContext,
 };
+use sunrise_plugin_sdk::server_metrics::{ServerMetricsHost, TickStats, WorldCensus};
+use sunrise_plugin_sdk::tags::RegistryLookup;
 
 use crate::ClearLagPlugin;
-use crate::config::{CONFIG_PATH, ClearLagConfig, load_config, normalize_key, save_config};
+use crate::config::{
+    CONFIG_PATH, ClearLagConfig, load_config, normalize_key, normalize_tag_key, save_config,
+};
 use crate::engine::{
-    CLEARLAG_PREFIX, ClearLagEngine, EntityInfo, Snapshot, SweepReport, SweepTarget,
+    AdaptiveThresholds, CLEARLAG_PREFIX, ClearLagEngine, EntityInfo, Snapshot, SweepReport,
+    SweepTarget, adaptive_thresholds,
 };
 
 pub const PLUGIN_NAME: &str = "sunrise-clearlag";
@@ -35,7 +44,34 @@ pub fn plugin_meta() -> PluginMeta {
     PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION")).with_api_version(ApiVersion::new(8, 0))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Latest host telemetry pulled from the SDK `ServerMetricsHost` seam.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostMetrics {
+    pub tick_stats: Option<TickStats>,
+    pub world_census: WorldCensus,
+}
+
+impl HostMetrics {
+    /// Snapshots tick timing and world census from a host metrics provider.
+    pub fn from_host(host: &mut dyn ServerMetricsHost) -> Self {
+        let tick_stats = host.tick_stats();
+        let tick_stats = (tick_stats.sample_count > 0).then_some(tick_stats);
+        Self {
+            tick_stats,
+            world_census: host.world_census(),
+        }
+    }
+
+    /// Reads telemetry from the server context when the host exposes it.
+    pub fn from_server(server: &mut dyn ServerContext) -> Self {
+        match server.server_metrics_host() {
+            Some(host) => Self::from_host(host),
+            None => Self::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ServiceStatus {
     pub config: ClearLagConfig,
     pub next_sweep_seconds: u64,
@@ -43,6 +79,8 @@ pub struct ServiceStatus {
     pub total_removed: u64,
     pub tracked_entities: usize,
     pub last_report: Option<SweepReport>,
+    pub host_metrics: HostMetrics,
+    pub effective_thresholds: AdaptiveThresholds,
 }
 
 struct ServiceState {
@@ -52,6 +90,7 @@ struct ServiceState {
     sweeps_performed: u64,
     total_removed: u64,
     last_report: Option<SweepReport>,
+    metrics: HostMetrics,
 }
 
 /// Thread-safe cleanup service exported through `ServiceRegistry`.
@@ -72,6 +111,7 @@ impl ClearLagService {
                 sweeps_performed: 0,
                 total_removed: 0,
                 last_report: None,
+                metrics: HostMetrics::default(),
             }),
         }
     }
@@ -97,6 +137,14 @@ impl ClearLagService {
     #[must_use]
     pub fn status(&self) -> ServiceStatus {
         let state = self.lock_state();
+        let effective_thresholds = adaptive_thresholds(
+            state.engine.config(),
+            state
+                .metrics
+                .tick_stats
+                .as_ref()
+                .map(|stats| stats.average_nanos),
+        );
         ServiceStatus {
             config: state.engine.config().clone(),
             next_sweep_seconds: state.remaining_seconds,
@@ -104,7 +152,39 @@ impl ClearLagService {
             total_removed: state.total_removed,
             tracked_entities: state.engine.tracked_count(),
             last_report: state.last_report.clone(),
+            host_metrics: state.metrics.clone(),
+            effective_thresholds,
         }
+    }
+
+    #[must_use]
+    pub fn host_metrics(&self) -> HostMetrics {
+        self.lock_state().metrics.clone()
+    }
+
+    /// Replaces cached host telemetry; used by tests and embedders without a host seam.
+    pub fn apply_host_metrics(&self, metrics: HostMetrics) {
+        self.lock_state().metrics = metrics;
+    }
+
+    /// Pulls fresh telemetry from the host metrics seam when available.
+    pub fn refresh_host_metrics(&self, server: &mut dyn ServerContext) -> HostMetrics {
+        let metrics = HostMetrics::from_server(server);
+        self.lock_state().metrics = metrics.clone();
+        metrics
+    }
+
+    #[must_use]
+    pub fn effective_thresholds(&self) -> AdaptiveThresholds {
+        let state = self.lock_state();
+        adaptive_thresholds(
+            state.engine.config(),
+            state
+                .metrics
+                .tick_stats
+                .as_ref()
+                .map(|stats| stats.average_nanos),
+        )
     }
 
     pub fn observe_spawn(&self, info: EntityInfo) {
@@ -167,8 +247,19 @@ impl ClearLagService {
 
     /// Returns a snapshot of the incrementally tracked entities without scanning worlds.
     #[must_use]
-    pub fn check(&self, _server: &mut dyn ServerContext) -> Snapshot {
-        self.lock_state().engine.snapshot()
+    pub fn check(&self, server: &mut dyn ServerContext) -> Snapshot {
+        self.refresh_host_metrics(server);
+        let state = self.lock_state();
+        let thresholds = adaptive_thresholds(
+            state.engine.config(),
+            state
+                .metrics
+                .tick_stats
+                .as_ref()
+                .map(|stats| stats.average_nanos),
+        )
+        .effective;
+        state.engine.snapshot_with_thresholds(thresholds)
     }
 
     /// Manual whitelist-respecting sweep across all loaded worlds.
@@ -202,10 +293,22 @@ impl ClearLagService {
         target: SweepTarget,
         smart: bool,
     ) -> SweepReport {
+        self.refresh_host_metrics(server);
         let (plan, protected_skipped, deferred, scanned) = {
             let state = self.lock_state();
             let budget = state.engine.config().max_removals_per_tick;
-            let planned = state.engine.plan_with_budget(target, smart, budget);
+            let thresholds = adaptive_thresholds(
+                state.engine.config(),
+                state
+                    .metrics
+                    .tick_stats
+                    .as_ref()
+                    .map(|stats| stats.average_nanos),
+            )
+            .effective;
+            let planned = state
+                .engine
+                .plan_with_budget_at(target, smart, budget, thresholds);
             let scanned = state.engine.tracked_count();
             (
                 planned.entities,
@@ -266,8 +369,97 @@ impl ClearLagService {
         }
     }
 
+    /// Builds the admin-console panel descriptor for cleanup stats and status.
+    #[must_use]
+    pub fn panel_descriptor(&self) -> PanelDescriptor {
+        let state = self.lock_state();
+        let config = state.engine.config();
+        let adaptive = adaptive_thresholds(
+            config,
+            state
+                .metrics
+                .tick_stats
+                .as_ref()
+                .map(|stats| stats.average_nanos),
+        );
+        let snapshot = state.engine.snapshot_with_thresholds(adaptive.effective);
+        let mut widgets = vec![
+            PanelWidget::metric("tracked_entities", snapshot.total_entities as f64),
+            PanelWidget::metric("items", snapshot.total_items as f64),
+            PanelWidget::metric("mobs", snapshot.total_mobs as f64),
+            PanelWidget::metric("protected_entities", snapshot.protected_entities as f64),
+            PanelWidget::metric("sweeps", state.sweeps_performed as f64),
+            PanelWidget::metric("removed_total", state.total_removed as f64),
+            PanelWidget::metric("item_threshold", adaptive.effective.item as f64),
+            PanelWidget::metric("entity_threshold", adaptive.effective.entity as f64),
+            PanelWidget::new(Component::text(format!(
+                "enabled={} interval={}s next_sweep={}s adaptive={}",
+                config.enabled,
+                config.sweep_interval_seconds,
+                state.remaining_seconds,
+                adaptive.triggered
+            ))),
+        ];
+        if let Some(tps) = adaptive.tps {
+            widgets.push(PanelWidget::metric("tps", tps));
+        }
+        if !state.metrics.world_census.worlds.is_empty() {
+            widgets.push(PanelWidget::metric(
+                "census_entities",
+                state.metrics.world_census.total_entities() as f64,
+            ));
+            widgets.push(PanelWidget::metric(
+                "census_loaded_chunks",
+                state.metrics.world_census.total_loaded_chunks() as f64,
+            ));
+        }
+        if let Some(report) = &state.last_report {
+            widgets.push(PanelWidget::new(Component::text(format!(
+                "Last sweep: {} removed ({} items, {} mobs), {} skipped, {} deferred",
+                report.removed_total(),
+                report.removed_items,
+                report.removed_mobs,
+                report.protected_skipped,
+                report.deferred
+            ))));
+        }
+        if !snapshot.hotspots.is_empty() {
+            let rows = snapshot
+                .hotspots
+                .iter()
+                .map(|chunk| {
+                    vec![
+                        chunk.world.clone(),
+                        chunk.x.to_string(),
+                        chunk.z.to_string(),
+                        chunk.items.to_string(),
+                        chunk.mobs.to_string(),
+                        chunk.entities.to_string(),
+                        chunk.protected.to_string(),
+                    ]
+                })
+                .collect();
+            widgets.push(PanelWidget::Table {
+                columns: vec![
+                    "world".to_owned(),
+                    "x".to_owned(),
+                    "z".to_owned(),
+                    "items".to_owned(),
+                    "mobs".to_owned(),
+                    "entities".to_owned(),
+                    "protected".to_owned(),
+                ],
+                rows,
+            });
+        }
+        PanelDescriptor::new(PLUGIN_NAME, Component::text("Sunrise ClearLag"))
+            .with_revision(state.sweeps_performed)
+            .with_widgets(widgets)
+    }
+
     /// One-second scheduler tick: emits warnings, then performs a smart sweep when due.
     pub fn on_timer_tick(&self, server: &mut dyn ServerContext) {
+        self.refresh_host_metrics(server);
         let (emit_warnings, remaining, sweep_due) = {
             let mut state = self.lock_state();
             let config = state.engine.config().clone();
@@ -375,11 +567,27 @@ fn refresh_entity_metadata(
     server: &mut dyn ServerContext,
     world_id: &WorldId,
     entity_id: EntityId,
+    entity_type: &NamespacedKey,
     info: &mut EntityInfo,
 ) {
+    let mut dropped_material: Option<MaterialId> = None;
     server.with_world(world_id, &mut |world| {
         world.with_entity(entity_id, &mut |entity| {
             info.named = entity.custom_name().is_some();
+            if entity.is_tamed() {
+                info.tamed = true;
+            }
+            if let Some(owner) = entity.owner_uuid() {
+                info.owner_uuid = Some(owner.to_string());
+            }
+            let scoreboard_tags = entity.scoreboard_tags();
+            if !scoreboard_tags.is_empty() {
+                info.scoreboard_tags = scoreboard_tags.to_vec();
+            }
+            if let Some(stack) = entity.dropped_item() {
+                dropped_material = Some(stack.material.clone());
+                info.item_key = Some(normalize_key(&stack.material.key().to_string()));
+            }
             let pdc = entity.pdc();
             for key in pdc.keys() {
                 let Some(value) = pdc.get(key) else {
@@ -400,6 +608,35 @@ fn refresh_entity_metadata(
             }
         });
     });
+    if dropped_material.is_none()
+        && let Some(item_key) = &info.item_key
+    {
+        dropped_material = MaterialId::parse(item_key).ok();
+    }
+    let registry = server.registry_lookup();
+    apply_registry_metadata(info, registry, entity_type, dropped_material.as_ref());
+}
+
+fn apply_registry_metadata(
+    info: &mut EntityInfo,
+    registry: Option<&mut dyn RegistryLookup>,
+    entity_type: &NamespacedKey,
+    dropped_material: Option<&MaterialId>,
+) {
+    let Some(registry) = registry else {
+        return;
+    };
+    if let Some(category) = registry.entity_type_category(entity_type) {
+        info.mob_category = Some(category);
+    }
+    if let Some(material) = dropped_material {
+        info.item_tags = registry
+            .item_tags(material)
+            .iter()
+            .map(|tag| normalize_tag_key(&tag.to_string()))
+            .filter(|tag| !tag.is_empty() && tag != "minecraft:")
+            .collect();
+    }
 }
 
 #[must_use]
@@ -481,6 +718,23 @@ pub fn format_status_lines(status: &ServiceStatus) -> Vec<String> {
             status.total_removed
         ),
     ];
+    let adaptive = &status.effective_thresholds;
+    lines.push(format!(
+        "{CLEARLAG_PREFIX} effective thresholds: items>={}, mobs>={} (adaptive_triggered={}, tps={}).",
+        adaptive.effective.item,
+        adaptive.effective.entity,
+        adaptive.triggered,
+        adaptive
+            .tps
+            .map_or_else(|| "unknown".to_owned(), |tps| format!("{tps:.1}"))
+    ));
+    if !status.host_metrics.world_census.worlds.is_empty() {
+        lines.push(format!(
+            "{CLEARLAG_PREFIX} host census: {} loaded chunks, {} entities.",
+            status.host_metrics.world_census.total_loaded_chunks(),
+            status.host_metrics.world_census.total_entities()
+        ));
+    }
     if let Some(report) = &status.last_report {
         lines.push(format!(
             "{CLEARLAG_PREFIX} last sweep: {} removed ({} items, {} mobs), {} protected skipped.",
@@ -559,12 +813,23 @@ impl Plugin for ClearLagPlugin {
                 chunk.x,
                 chunk.z,
             );
-            refresh_entity_metadata(server, &event.location.world, event.entity_id, &mut info);
+            refresh_entity_metadata(
+                server,
+                &event.location.world,
+                event.entity_id,
+                &event.entity_type,
+                &mut info,
+            );
             service.observe_spawn(info);
         });
 
         let service = Arc::clone(&self.service);
         ctx.subscribe::<EntityDeathEvent>(EventPriority::Normal, move |event, _server| {
+            service.observe_death(event.entity_id.as_u64());
+        });
+
+        let service = Arc::clone(&self.service);
+        ctx.subscribe::<EntityLeaveLevelEvent>(EventPriority::Normal, move |event, _server| {
             service.observe_death(event.entity_id.as_u64());
         });
 
@@ -618,7 +883,7 @@ fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<ClearLagService>)
         .alias(COMMAND_ALIAS)
         .permission(PERMISSION_NODE)
         .description("Smart entity and item cleanup with hotspot detection and whitelist")
-        .usage("/clearlag <check|clear|whitelist|status|reload>")
+        .usage("/clearlag [subcommand:choice]")
         .subcommand(
             CommandSpec::new("check")
                 .description("Report tracked entity/item counts and hotspot chunks")
@@ -627,21 +892,21 @@ fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<ClearLagService>)
         .subcommand(
             CommandSpec::new("clear")
                 .description("Run a manual whitelist-respecting sweep")
-                .usage("/clearlag clear [items|mobs|all]")
+                .usage("/clearlag clear [target:choice]")
                 .arg(ArgSpec::optional("target")),
         )
         .subcommand(
             CommandSpec::new("whitelist")
                 .description("Manage the protected entity/item whitelist")
-                .usage("/clearlag whitelist <add|remove|list>")
+                .usage("/clearlag whitelist [action:choice]")
                 .subcommand(
                     CommandSpec::new("add")
-                        .usage("/clearlag whitelist add <id>")
+                        .usage("/clearlag whitelist add <id:string>")
                         .arg(ArgSpec::required("id")),
                 )
                 .subcommand(
                     CommandSpec::new("remove")
-                        .usage("/clearlag whitelist remove <id>")
+                        .usage("/clearlag whitelist remove <id:string>")
                         .arg(ArgSpec::required("id")),
                 )
                 .subcommand(CommandSpec::new("list").usage("/clearlag whitelist list")),
@@ -700,7 +965,7 @@ fn handle_command(
                 Some(raw) => match SweepTarget::parse(raw) {
                     Some(target) => target,
                     None => {
-                        let usage = "Usage: /clearlag clear [items|mobs|all]";
+                        let usage = "Usage: /clearlag clear [target:choice] (items|mobs|all)";
                         sink.send_message(usage);
                         return CommandResult::Usage(usage.to_owned());
                     }
@@ -738,10 +1003,10 @@ fn handle_command(
         }
         Some(other) => {
             let message = format!(
-                "{CLEARLAG_PREFIX} Unknown subcommand '{other}'. Usage: /clearlag <check|clear|whitelist|status|reload>"
+                "{CLEARLAG_PREFIX} Unknown subcommand '{other}'. Usage: /clearlag [subcommand:choice]"
             );
             sink.send_message(&message);
-            CommandResult::Usage("/clearlag <check|clear|whitelist|status|reload>".to_owned())
+            CommandResult::Usage("/clearlag [subcommand:choice]".to_owned())
         }
     }
 }
@@ -769,7 +1034,7 @@ fn handle_whitelist_command(
         }
         Some(action @ ("add" | "remove")) => {
             let Some(raw_id) = ctx.args.get(2) else {
-                let usage = format!("Usage: /clearlag whitelist {action} <id>");
+                let usage = format!("Usage: /clearlag whitelist {action} <id:string>");
                 sink.send_message(&usage);
                 return CommandResult::Usage(usage);
             };
@@ -812,10 +1077,10 @@ fn handle_whitelist_command(
         }
         Some(other) => {
             let usage = format!(
-                "{CLEARLAG_PREFIX} Unknown whitelist action '{other}'. Usage: /clearlag whitelist <add|remove|list>"
+                "{CLEARLAG_PREFIX} Unknown whitelist action '{other}'. Usage: /clearlag whitelist [action:choice]"
             );
             sink.send_message(&usage);
-            CommandResult::Usage("/clearlag whitelist <add|remove|list>".to_owned())
+            CommandResult::Usage("/clearlag whitelist [action:choice]".to_owned())
         }
     }
 }
@@ -831,6 +1096,7 @@ mod tests {
     use sunrise_plugin_sdk::prelude::VecMessageSink;
     use sunrise_plugin_sdk::server::Server;
     use sunrise_plugin_sdk::spatial::Location;
+    use sunrise_plugin_sdk::tags::MobCategory;
     use sunrise_plugin_sdk::world::{MockWorld, World};
 
     #[test]
@@ -921,6 +1187,7 @@ mod tests {
             entity_id: wolf_id,
             entity_type: NamespacedKey::minecraft("wolf")?,
             location: Location::at(world_id.clone(), 4.5, 64.0, 8.5),
+            loaded_from_disk: false,
             cancelled: false,
         };
         sunrise_plugin_sdk::event::dispatch_event_observe(&mut host, &mut wolf_event)?;
@@ -928,6 +1195,7 @@ mod tests {
             entity_id: star_id,
             entity_type: NamespacedKey::minecraft("item")?,
             location: Location::at(world_id, 4.5, 64.0, 8.5),
+            loaded_from_disk: false,
             cancelled: false,
         };
         sunrise_plugin_sdk::event::dispatch_event_observe(&mut host, &mut item_event)?;
@@ -973,6 +1241,184 @@ mod tests {
                 .any(|line| line.contains("permission"))
         );
         manager.disable_plugin(PLUGIN_NAME, &mut host)?;
+        Ok(())
+    }
+
+    struct FakeMetricsHost {
+        ticks: TickStats,
+        census: WorldCensus,
+    }
+
+    impl ServerMetricsHost for FakeMetricsHost {
+        fn tick_stats(&self) -> TickStats {
+            self.ticks.clone()
+        }
+
+        fn tick_times_nanos(
+            &self,
+            _limit: usize,
+        ) -> Vec<sunrise_plugin_sdk::server_metrics::ServerTickSample> {
+            Vec::new()
+        }
+
+        fn latest_tick(&self) -> Option<sunrise_plugin_sdk::server_metrics::ServerTickSample> {
+            None
+        }
+
+        fn memory_stats(&self) -> Option<sunrise_plugin_sdk::server_metrics::MemoryStats> {
+            None
+        }
+
+        fn world_census(&self) -> WorldCensus {
+            self.census.clone()
+        }
+    }
+
+    struct FakeRegistry;
+
+    impl RegistryLookup for FakeRegistry {
+        fn item_in_tag(&self, _item: &MaterialId, _tag: &NamespacedKey) -> bool {
+            false
+        }
+
+        fn item_tags(&self, item: &MaterialId) -> Vec<NamespacedKey> {
+            if item.key().key() == "diamond_sword" {
+                vec![NamespacedKey::minecraft_static("swords")]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn block_in_tag(&self, _block: &MaterialId, _tag: &NamespacedKey) -> bool {
+            false
+        }
+
+        fn block_tags(&self, _block: &MaterialId) -> Vec<NamespacedKey> {
+            Vec::new()
+        }
+
+        fn entity_type_in_tag(&self, _entity_type: &NamespacedKey, _tag: &NamespacedKey) -> bool {
+            false
+        }
+
+        fn entity_type_tags(&self, _entity_type: &NamespacedKey) -> Vec<NamespacedKey> {
+            Vec::new()
+        }
+
+        fn entity_type_category(&self, entity_type: &NamespacedKey) -> Option<MobCategory> {
+            match entity_type.key() {
+                "zombie" => Some(MobCategory::Hostile),
+                "contraption" => Some(MobCategory::Other),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn host_metrics_and_panel_descriptor_expose_live_cleanup_status() -> SdkResult<()> {
+        use sunrise_plugin_sdk::admin_panel::{AdminConsoleHost, EvidenceRef, PanelAction};
+        use sunrise_plugin_sdk::server_metrics::{ChunkCensus, WorldCensusEntry};
+
+        let world = WorldId::new("overworld")?;
+        let mut metrics_host = FakeMetricsHost {
+            ticks: TickStats::new(
+                20,
+                100_000_000,
+                80_000_000,
+                120_000_000,
+                95_000_000,
+                110_000_000,
+                118_000_000,
+            ),
+            census: WorldCensus::new(vec![WorldCensusEntry::new(
+                world.clone(),
+                ChunkCensus::new(9, 2, 120, 4),
+            )]),
+        };
+        let metrics = HostMetrics::from_host(&mut metrics_host);
+        assert_eq!(
+            metrics.tick_stats.as_ref().map(|stats| stats.average_nanos),
+            Some(100_000_000)
+        );
+        assert_eq!(metrics.world_census.total_loaded_chunks(), 9);
+        assert_eq!(metrics.world_census.total_entities(), 120);
+
+        let service = ClearLagService::new(ClearLagConfig::default());
+        service.replace_config(ClearLagConfig {
+            chunk_item_threshold: 64,
+            chunk_entity_threshold: 32,
+            adaptive_tps_threshold: 20.0,
+            adaptive_min_factor: 0.5,
+            ..ClearLagConfig::default()
+        });
+        service.apply_host_metrics(metrics);
+        let adaptive = service.effective_thresholds();
+        assert!(adaptive.triggered);
+        assert_eq!(adaptive.tps, Some(10.0));
+        assert_eq!(adaptive.effective.item, 32);
+        assert_eq!(adaptive.effective.entity, 16);
+
+        service.observe_spawn(
+            EntityInfo::new(1, "minecraft:zombie", "overworld", 0, 0)
+                .with_scoreboard_tag("keep")
+                .with_mob_category(MobCategory::Hostile),
+        );
+        let panel = service.panel_descriptor();
+        assert_eq!(panel.id, PLUGIN_NAME);
+        assert_eq!(panel.title.to_plain_text(), "Sunrise ClearLag");
+        assert_eq!(panel.revision, 0);
+
+        struct RecordingConsole(Vec<PanelDescriptor>);
+        impl AdminConsoleHost for RecordingConsole {
+            fn panels(&self) -> Vec<PanelDescriptor> {
+                self.0.clone()
+            }
+            fn submit_panel_action(&mut self, _action: PanelAction) -> SdkResult<()> {
+                Ok(())
+            }
+            fn evidence(&self, _reference: &EvidenceRef) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        let console = RecordingConsole(vec![panel]);
+        let listed = console
+            .panel(PLUGIN_NAME)
+            .ok_or_else(|| SdkError::PluginError("panel missing".to_owned()))?;
+        let metric = |label: &str| {
+            listed.widgets.iter().find_map(|widget| match widget {
+                PanelWidget::Metric {
+                    label: name, value, ..
+                } if name == label => Some(*value),
+                _ => None,
+            })
+        };
+        assert_eq!(metric("tracked_entities"), Some(1.0));
+        assert_eq!(metric("protected_entities"), Some(1.0));
+        assert_eq!(metric("item_threshold"), Some(32.0));
+        assert_eq!(metric("entity_threshold"), Some(16.0));
+        assert_eq!(metric("tps"), Some(10.0));
+        assert_eq!(metric("census_entities"), Some(120.0));
+        assert_eq!(metric("census_loaded_chunks"), Some(9.0));
+        Ok(())
+    }
+
+    #[test]
+    fn registry_metadata_sets_mob_category_and_dropped_item_tags() -> SdkResult<()> {
+        let mut info = EntityInfo::new(1, "modded:monster", "overworld", 0, 0)
+            .with_dropped_item("minecraft:diamond_sword");
+        let zombie = NamespacedKey::minecraft("zombie")?;
+        let sword = MaterialId::minecraft("diamond_sword")?;
+        let mut registry = FakeRegistry;
+        apply_registry_metadata(&mut info, Some(&mut registry), &zombie, Some(&sword));
+        assert_eq!(info.mob_category, Some(MobCategory::Hostile));
+        assert_eq!(info.item_tags, vec!["minecraft:swords".to_owned()]);
+
+        let mut technical = EntityInfo::new(2, "modded:contraption", "overworld", 0, 0);
+        let contraption = NamespacedKey::minecraft("contraption")?;
+        let mut registry = FakeRegistry;
+        apply_registry_metadata(&mut technical, Some(&mut registry), &contraption, None);
+        assert_eq!(technical.mob_category, Some(MobCategory::Other));
+        assert!(!ClearLagEngine::new(ClearLagConfig::default()).is_mob(&technical));
         Ok(())
     }
 }
