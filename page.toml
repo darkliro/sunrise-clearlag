@@ -24,6 +24,7 @@ Root command `/clearlag`, alias `/lagg`, permission `clearlag.admin`
 - `/clearlag check` — report tracked counts and hotspot chunks
 - `/clearlag clear [target:choice]` — manual whitelist-respecting sweep (`items`, `mobs`, `all`)
 - `/clearlag whitelist add <id:string>` / `remove <id:string>` / `list` — manage whitelist entries
+- `/clearlag action <sweep|smart|status>` — bounded admin-panel cleanup actions
 - `/clearlag reload` — reload `clearlag.toml`
 
 ## Requirements

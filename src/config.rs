@@ -40,6 +40,14 @@ pub struct ClearLagConfig {
     pub adaptive_min_factor: f64,
     pub clearable_modded_mobs: Vec<String>,
     pub whitelist: Vec<String>,
+    #[serde(default)]
+    pub exempt_worlds: Vec<String>,
+    #[serde(default)]
+    pub exempt_regions: Vec<String>,
+    #[serde(default = "default_emergency_tps_threshold")]
+    pub emergency_tps_threshold: f64,
+    #[serde(default = "default_emergency_cooldown_seconds")]
+    pub emergency_cooldown_seconds: u64,
 }
 
 impl Default for ClearLagConfig {
@@ -65,8 +73,39 @@ impl Default for ClearLagConfig {
                 .iter()
                 .map(|id| (*id).to_owned())
                 .collect(),
+            exempt_worlds: Vec::new(),
+            exempt_regions: Vec::new(),
+            emergency_tps_threshold: default_emergency_tps_threshold(),
+            emergency_cooldown_seconds: default_emergency_cooldown_seconds(),
         }
     }
+}
+
+fn default_emergency_tps_threshold() -> f64 {
+    15.0
+}
+
+fn default_emergency_cooldown_seconds() -> u64 {
+    30
+}
+
+/// Parses `<world>:<min_x>,<min_z>,<max_x>,<max_z>` in chunk coordinates.
+#[must_use]
+pub fn parse_exempt_region(raw: &str) -> Option<(String, i32, i32, i32, i32)> {
+    let (world, coords) = raw.trim().split_once(':')?;
+    let world = world.trim().to_ascii_lowercase();
+    if world.is_empty() || world.chars().any(char::is_control) {
+        return None;
+    }
+    let mut parts = coords.split(',');
+    let a = parts.next()?.trim().parse::<i32>().ok()?;
+    let b = parts.next()?.trim().parse::<i32>().ok()?;
+    let c = parts.next()?.trim().parse::<i32>().ok()?;
+    let d = parts.next()?.trim().parse::<i32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((world, a.min(c), b.min(d), a.max(c), b.max(d)))
 }
 
 /// Lowercases a namespaced identifier and supplies the `minecraft:` namespace when omitted.
@@ -143,7 +182,47 @@ impl ClearLagConfig {
         self.protected_item_tags = normalized_tag_list(self.protected_item_tags);
         self.whitelist = normalized_list(self.whitelist);
         self.clearable_modded_mobs = normalized_list(self.clearable_modded_mobs);
+        let mut worlds: Vec<String> = self
+            .exempt_worlds
+            .into_iter()
+            .map(|world| world.trim().to_ascii_lowercase())
+            .filter(|world| !world.is_empty() && !world.chars().any(char::is_control))
+            .collect();
+        worlds.sort();
+        worlds.dedup();
+        self.exempt_worlds = worlds;
+        let mut regions: Vec<String> = self
+            .exempt_regions
+            .iter()
+            .filter_map(|raw| parse_exempt_region(raw))
+            .map(|(world, min_x, min_z, max_x, max_z)| {
+                format!("{world}:{min_x},{min_z},{max_x},{max_z}")
+            })
+            .collect();
+        regions.sort();
+        regions.dedup();
+        self.exempt_regions = regions;
+        if !self.emergency_tps_threshold.is_finite() || self.emergency_tps_threshold <= 0.0 {
+            self.emergency_tps_threshold = default_emergency_tps_threshold();
+        }
+        self.emergency_tps_threshold = self.emergency_tps_threshold.clamp(1.0, 20.0);
+        self.emergency_cooldown_seconds = self.emergency_cooldown_seconds.max(1);
         self
+    }
+
+    #[must_use]
+    pub fn is_exempt(&self, world: &str, chunk_x: i32, chunk_z: i32) -> bool {
+        let world = world.trim().to_ascii_lowercase();
+        if self.exempt_worlds.iter().any(|entry| entry == &world) {
+            return true;
+        }
+        self.exempt_regions.iter().any(|raw| {
+            parse_exempt_region(raw).is_some_and(|(rw, min_x, min_z, max_x, max_z)| {
+                rw == world
+                    && (min_x..=max_x).contains(&chunk_x)
+                    && (min_z..=max_z).contains(&chunk_z)
+            })
+        })
     }
 
     #[must_use]

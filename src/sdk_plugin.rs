@@ -1,7 +1,10 @@
 //! Sunrise SDK binding: live entity scanning, service export, commands and Folia scheduling.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use serde::{Deserialize, Serialize};
 
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandSpec};
@@ -31,6 +34,7 @@ use crate::engine::{
     AdaptiveThresholds, CLEARLAG_PREFIX, ClearLagEngine, EntityInfo, Snapshot, SweepReport,
     SweepTarget, adaptive_thresholds,
 };
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
 
 pub const PLUGIN_NAME: &str = "sunrise-clearlag";
 pub const COMMAND_NAME: &str = "clearlag";
@@ -38,6 +42,8 @@ pub const COMMAND_ALIAS: &str = "lagg";
 pub const PERMISSION_NODE: &str = "clearlag.admin";
 
 const TICKS_PER_SECOND: u64 = 20;
+const STATE_FILE: &str = "clearlag-state.json";
+const STATE_VERSION: u32 = 1;
 
 #[must_use]
 pub fn plugin_meta() -> PluginMeta {
@@ -81,6 +87,63 @@ pub struct ServiceStatus {
     pub last_report: Option<SweepReport>,
     pub host_metrics: HostMetrics,
     pub effective_thresholds: AdaptiveThresholds,
+    pub emergency_sweeps: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredReport {
+    target: String,
+    smart: bool,
+    scanned: usize,
+    removed_items: usize,
+    removed_mobs: usize,
+    protected_skipped: usize,
+    deferred: usize,
+    chunks_affected: usize,
+}
+
+impl From<&SweepReport> for StoredReport {
+    fn from(report: &SweepReport) -> Self {
+        Self {
+            target: report.target.as_str().to_owned(),
+            smart: report.smart,
+            scanned: report.scanned,
+            removed_items: report.removed_items,
+            removed_mobs: report.removed_mobs,
+            protected_skipped: report.protected_skipped,
+            deferred: report.deferred,
+            chunks_affected: report.chunks_affected,
+        }
+    }
+}
+
+impl From<&StoredReport> for SweepReport {
+    fn from(report: &StoredReport) -> Self {
+        Self {
+            target: SweepTarget::parse(&report.target).unwrap_or(SweepTarget::All),
+            smart: report.smart,
+            scanned: report.scanned,
+            removed_items: report.removed_items,
+            removed_mobs: report.removed_mobs,
+            protected_skipped: report.protected_skipped,
+            deferred: report.deferred,
+            chunks_affected: report.chunks_affected,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    sweeps_performed: u64,
+    #[serde(default)]
+    total_removed: u64,
+    #[serde(default)]
+    emergency_sweeps: u64,
+    #[serde(default)]
+    last_report: Option<StoredReport>,
 }
 
 struct ServiceState {
@@ -89,6 +152,8 @@ struct ServiceState {
     warned: BTreeSet<u64>,
     sweeps_performed: u64,
     total_removed: u64,
+    emergency_sweeps: u64,
+    emergency_cooldown_seconds: u64,
     last_report: Option<SweepReport>,
     metrics: HostMetrics,
 }
@@ -96,6 +161,8 @@ struct ServiceState {
 /// Thread-safe cleanup service exported through `ServiceRegistry`.
 pub struct ClearLagService {
     inner: Mutex<ServiceState>,
+    data_dir: Mutex<Option<PathBuf>>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl ClearLagService {
@@ -110,9 +177,13 @@ impl ClearLagService {
                 warned: BTreeSet::new(),
                 sweeps_performed: 0,
                 total_removed: 0,
+                emergency_sweeps: 0,
+                emergency_cooldown_seconds: 0,
                 last_report: None,
                 metrics: HostMetrics::default(),
             }),
+            data_dir: Mutex::new(None),
+            write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -154,6 +225,7 @@ impl ClearLagService {
             last_report: state.last_report.clone(),
             host_metrics: state.metrics.clone(),
             effective_thresholds,
+            emergency_sweeps: state.emergency_sweeps,
         }
     }
 
@@ -245,6 +317,85 @@ impl ClearLagService {
         save_config(store, &config)
     }
 
+    /// Sets the confined plugin data directory used for cleanup history.
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, StoredState)> {
+        let dir = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let state = self.lock_state();
+        let snapshot = StoredState {
+            version: STATE_VERSION,
+            sweeps_performed: state.sweeps_performed,
+            total_removed: state.total_removed,
+            emergency_sweeps: state.emergency_sweeps,
+            last_report: state.last_report.as_ref().map(StoredReport::from),
+        };
+        Some((dir, snapshot))
+    }
+
+    /// Loads persisted cleanup counters and last sweep report after restart.
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self
+            .data_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let stored: StoredState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("parse {STATE_FILE}: {err}"))?;
+        if stored.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                stored.version
+            ));
+        }
+        let mut state = self.lock_state();
+        state.sweeps_performed = stored.sweeps_performed;
+        state.total_removed = stored.total_removed;
+        state.emergency_sweeps = stored.emergency_sweeps;
+        state.last_report = stored.last_report.as_ref().map(SweepReport::from);
+        Ok(true)
+    }
+
+    /// Atomically persists cleanup history without holding the state mutex during I/O.
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, snapshot)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        write_state(&dir, &snapshot)
+    }
+
+    /// Persists cleanup history on a background thread off the tick path.
+    pub fn persist_state_async(&self) {
+        let Some((dir, snapshot)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = write_state(&dir, &snapshot);
+        });
+    }
+
     /// Returns a snapshot of the incrementally tracked entities without scanning worlds.
     #[must_use]
     pub fn check(&self, server: &mut dyn ServerContext) -> Snapshot {
@@ -279,12 +430,15 @@ impl ClearLagService {
     }
 
     fn record_report(&self, report: &SweepReport) {
-        let mut state = self.lock_state();
-        state.sweeps_performed = state.sweeps_performed.saturating_add(1);
-        state.total_removed = state
-            .total_removed
-            .saturating_add(report.removed_total() as u64);
-        state.last_report = Some(report.clone());
+        {
+            let mut state = self.lock_state();
+            state.sweeps_performed = state.sweeps_performed.saturating_add(1);
+            state.total_removed = state
+                .total_removed
+                .saturating_add(report.removed_total() as u64);
+            state.last_report = Some(report.clone());
+        }
+        self.persist_state_async();
     }
 
     fn execute_sweep(
@@ -390,14 +544,18 @@ impl ClearLagService {
             PanelWidget::metric("protected_entities", snapshot.protected_entities as f64),
             PanelWidget::metric("sweeps", state.sweeps_performed as f64),
             PanelWidget::metric("removed_total", state.total_removed as f64),
+            PanelWidget::metric("emergency_sweeps", state.emergency_sweeps as f64),
             PanelWidget::metric("item_threshold", adaptive.effective.item as f64),
             PanelWidget::metric("entity_threshold", adaptive.effective.entity as f64),
             PanelWidget::new(Component::text(format!(
-                "enabled={} interval={}s next_sweep={}s adaptive={}",
+                "enabled={} interval={}s next_sweep={}s adaptive={} exempt_worlds={} exempt_regions={} emergency_tps={:.2}",
                 config.enabled,
                 config.sweep_interval_seconds,
                 state.remaining_seconds,
-                adaptive.triggered
+                adaptive.triggered,
+                config.exempt_worlds.len(),
+                config.exempt_regions.len(),
+                config.emergency_tps_threshold
             ))),
         ];
         if let Some(tps) = adaptive.tps {
@@ -457,16 +615,38 @@ impl ClearLagService {
             .with_widgets(widgets)
     }
 
-    /// One-second scheduler tick: emits warnings, then performs a smart sweep when due.
+    /// Executes an admin-console panel action (bounded to the supported cleanup controls).
+    pub fn apply_panel_action(
+        &self,
+        server: &mut dyn ServerContext,
+        action: &str,
+    ) -> Result<String, String> {
+        match action.trim().to_ascii_lowercase().as_str() {
+            "sweep" | "clear" => {
+                let report = self.clear(server, SweepTarget::All);
+                Ok(format_report(&report))
+            }
+            "smart" | "sweep_smart" => {
+                let report = self.clear_smart(server, SweepTarget::All);
+                Ok(format_report(&report))
+            }
+            "status" => Ok(format_status_lines(&self.status()).join("\n")),
+            other => Err(format!("unsupported panel action '{other}'")),
+        }
+    }
+
+    /// One-second scheduler tick: emits warnings, performs emergency TPS sweeps and
+    /// triggers the scheduled smart sweep when due.
     pub fn on_timer_tick(&self, server: &mut dyn ServerContext) {
         self.refresh_host_metrics(server);
-        let (emit_warnings, remaining, sweep_due) = {
+        let (emit_warnings, remaining, sweep_due, emergency) = {
             let mut state = self.lock_state();
             let config = state.engine.config().clone();
             if !config.enabled {
                 return;
             }
             state.remaining_seconds = state.remaining_seconds.saturating_sub(1);
+            state.emergency_cooldown_seconds = state.emergency_cooldown_seconds.saturating_sub(1);
             let remaining = state.remaining_seconds;
             let mut warning_count = 0usize;
             for threshold in &config.warning_seconds {
@@ -479,7 +659,15 @@ impl ClearLagService {
             } else {
                 0
             };
-            (emit_warnings, remaining, remaining == 0)
+            let tps = state
+                .metrics
+                .tick_stats
+                .as_ref()
+                .filter(|stats| stats.sample_count > 0 && stats.average_nanos > 0)
+                .map(|stats| 1_000_000_000.0 / stats.average_nanos as f64);
+            let emergency = tps.is_some_and(|tps| tps < config.emergency_tps_threshold)
+                && state.emergency_cooldown_seconds == 0;
+            (emit_warnings, remaining, remaining == 0, emergency)
         };
 
         for _ in 0..emit_warnings {
@@ -488,28 +676,51 @@ impl ClearLagService {
             )));
         }
 
-        if !sweep_due {
+        if !sweep_due && !emergency {
             return;
         }
 
         let report = self.execute_sweep(server, SweepTarget::All, true);
-        let broadcast = {
+        let (broadcast, was_scheduled) = {
             let mut state = self.lock_state();
             let interval = state.engine.config().sweep_interval_seconds;
             let broadcast = state.engine.config().broadcast_events;
-            state.remaining_seconds = interval;
-            state.warned.clear();
+            let emergency_cooldown = state.engine.config().emergency_cooldown_seconds;
             state.sweeps_performed = state.sweeps_performed.saturating_add(1);
             state.total_removed = state
                 .total_removed
                 .saturating_add(report.removed_total() as u64);
             state.last_report = Some(report.clone());
-            broadcast
+            if sweep_due {
+                state.remaining_seconds = interval;
+                state.warned.clear();
+            }
+            if emergency {
+                state.emergency_sweeps = state.emergency_sweeps.saturating_add(1);
+                state.emergency_cooldown_seconds = emergency_cooldown;
+            }
+            (broadcast, sweep_due)
         };
+        self.persist_state_async();
         if broadcast {
-            server.broadcast(&Component::text(format_report(&report)));
+            if emergency && !was_scheduled {
+                server.broadcast(&Component::text(format!(
+                    "{CLEARLAG_PREFIX} Emergency TPS sweep: {}",
+                    format_report(&report)
+                )));
+            } else {
+                server.broadcast(&Component::text(format_report(&report)));
+            }
         }
     }
+}
+
+fn write_state(dir: &Path, state: &StoredState) -> Result<(), String> {
+    let path = confined_write_path(dir, Path::new(STATE_FILE))
+        .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+    let json =
+        serde_json::to_vec_pretty(state).map_err(|err| format!("serialize {STATE_FILE}: {err}"))?;
+    atomic_write(&path, &json).map_err(|err| format!("write {}: {err}", path.display()))
 }
 
 fn validated_key(raw: &str) -> SdkResult<String> {
@@ -728,6 +939,14 @@ pub fn format_status_lines(status: &ServiceStatus) -> Vec<String> {
             .tps
             .map_or_else(|| "unknown".to_owned(), |tps| format!("{tps:.1}"))
     ));
+    lines.push(format!(
+        "{CLEARLAG_PREFIX} exemptions: worlds={}, regions={}, emergency_tps<{:.1} cooldown={}s, emergency_sweeps={}.",
+        config.exempt_worlds.len(),
+        config.exempt_regions.len(),
+        config.emergency_tps_threshold,
+        config.emergency_cooldown_seconds,
+        status.emergency_sweeps
+    ));
     if !status.host_metrics.world_census.worlds.is_empty() {
         lines.push(format!(
             "{CLEARLAG_PREFIX} host census: {} loaded chunks, {} entities.",
@@ -801,6 +1020,13 @@ impl Plugin for ClearLagPlugin {
             }
         };
         self.service.replace_config(config);
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger().warn(
+                PLUGIN_NAME,
+                &format!("failed to load cleanup history: {err}"),
+            );
+        }
         ctx.register_service(Arc::clone(&self.service))?;
 
         let service = Arc::clone(&self.service);
@@ -873,6 +1099,10 @@ impl Plugin for ClearLagPlugin {
             ctx.logger()
                 .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
         }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
+        }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
@@ -915,6 +1145,12 @@ fn register_commands(ctx: &mut PluginContext<'_>, service: Arc<ClearLagService>)
             CommandSpec::new("status")
                 .description("Show scheduler, threshold and whitelist status")
                 .usage("/clearlag status"),
+        )
+        .subcommand(
+            CommandSpec::new("action")
+                .description("Run a bounded admin-panel cleanup action")
+                .usage("/clearlag action <action:choice>")
+                .arg(ArgSpec::required("action")),
         )
         .subcommand(
             CommandSpec::new("reload")
@@ -980,6 +1216,24 @@ fn handle_command(
             CommandResult::Ok(Some(message))
         }
         Some("whitelist") => handle_whitelist_command(service, ctx, server, sink),
+        Some("action") => {
+            let Some(action) = ctx.args.get(1) else {
+                let usage = "Usage: /clearlag action <sweep|smart|status>";
+                sink.send_message(usage);
+                return CommandResult::Usage(usage.to_owned());
+            };
+            match service.apply_panel_action(server, action) {
+                Ok(message) => {
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{CLEARLAG_PREFIX} {err}");
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
         Some("reload") => {
             let store = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
             match service.reload(&store) {
@@ -1420,5 +1674,99 @@ mod tests {
         assert_eq!(technical.mob_category, Some(MobCategory::Other));
         assert!(!ClearLagEngine::new(ClearLagConfig::default()).is_mob(&technical));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod persistence_tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-clearlag-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn crash_restart_restores_cleanup_counters() {
+        let dir = temp_dir("restart");
+        let first = ClearLagService::new(ClearLagConfig::default());
+        first.set_data_dir(dir.clone());
+        first.record_report(&SweepReport {
+            target: SweepTarget::All,
+            smart: true,
+            scanned: 10,
+            removed_items: 3,
+            removed_mobs: 2,
+            protected_skipped: 1,
+            deferred: 0,
+            chunks_affected: 2,
+        });
+        if let Ok(mut state) = first.inner.lock() {
+            state.emergency_sweeps = 2;
+        }
+        first.persist_state().expect("persist state");
+
+        let restarted = ClearLagService::new(ClearLagConfig::default());
+        restarted.set_data_dir(dir.clone());
+        assert!(restarted.load_state().expect("load state"));
+        let status = restarted.status();
+        assert_eq!(status.sweeps_performed, 1);
+        assert_eq!(status.total_removed, 5);
+        assert_eq!(status.emergency_sweeps, 2);
+        assert!(
+            status
+                .last_report
+                .as_ref()
+                .is_some_and(|report| report.removed_total() == 5)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn panel_action_routes_bounded_controls() {
+        let mut host = sunrise_plugin_sdk::live_host::LiveServerHost::new();
+        let service = ClearLagService::new(ClearLagConfig::default());
+        assert!(service.apply_panel_action(&mut host, "bogus").is_err());
+        let status = service
+            .apply_panel_action(&mut host, "status")
+            .expect("status action");
+        assert!(status.contains("status:"));
+        let sweep = service
+            .apply_panel_action(&mut host, "sweep")
+            .expect("sweep action");
+        assert!(sweep.contains("Removed"));
+    }
+
+    #[test]
+    fn exemptions_protect_worlds_and_regions() {
+        let config = ClearLagConfig {
+            exempt_worlds: vec![" World_Nether ".to_owned()],
+            exempt_regions: vec!["overworld:10,10,20,20".to_owned()],
+            ..ClearLagConfig::default()
+        }
+        .normalized();
+        assert!(config.is_exempt("world_nether", 0, 0));
+        assert!(config.is_exempt("overworld", 15, 15));
+        assert!(!config.is_exempt("overworld", 5, 5));
+        let engine = ClearLagEngine::new(config);
+        assert!(engine.is_protected(&EntityInfo::new(
+            1,
+            "minecraft:zombie",
+            "world_nether",
+            0,
+            0
+        )));
+        assert!(engine.is_protected(&EntityInfo::new(2, "minecraft:zombie", "overworld", 15, 15)));
+        assert!(!engine.is_protected(&EntityInfo::new(3, "minecraft:zombie", "overworld", 5, 5)));
     }
 }

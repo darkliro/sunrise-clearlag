@@ -450,6 +450,12 @@ impl ClearLagEngine {
     /// Applies the configured whitelist, named/tamed/owned/tagged protection and player guard.
     #[must_use]
     pub fn is_protected(&self, info: &EntityInfo) -> bool {
+        if self
+            .config
+            .is_exempt(&info.world, info.chunk_x, info.chunk_z)
+        {
+            return true;
+        }
         let kind = normalize_key(&info.kind);
         if kind == "minecraft:player" {
             return true;

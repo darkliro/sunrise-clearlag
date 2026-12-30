@@ -8,6 +8,7 @@
 pub mod config;
 pub mod engine;
 pub mod sdk_plugin;
+pub mod storage;
 
 use std::sync::Arc;
 
